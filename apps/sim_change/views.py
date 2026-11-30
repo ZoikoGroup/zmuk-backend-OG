@@ -30,7 +30,10 @@ from rest_framework.views import APIView
 from apps.add_line.models import Line
 
 from .models import SimTypeChangeCase
-from .services import eligibility, esim_access, idempotency, notifications, presenter, quote, requests
+from .services import eligibility, esim_access, idempotency, notifications, presenter, quote
+# Our own case-request service, not the HTTP library: aliased so it is never
+# mistaken for `requests` (it makes no outbound calls).
+from .services import requests as case_requests
 from .services.address import AddressError
 from .services.transitions import TransitionError
 
@@ -81,7 +84,7 @@ class SimTypeQuoteView(_CustomerView):
             result = eligibility.assess(request.user, line, to_type=to_type)
             if to_type not in ("esim", "psim") or to_type == result.current_type:
                 raise TransitionError("INVALID_TARGET", "Choose the other SIM type for this line.", 422)
-            requests.raise_if_blocked(result)
+            case_requests.raise_if_blocked(result)
             body = quote.build_quote(request.user, result, device=request.data.get("device") or {})
         except TransitionError as exc:
             return _error(exc)
@@ -105,7 +108,7 @@ class SimTypeChangeCreateView(_CustomerView):
             return _no_store(Response(started["body"], status=started["status_code"]))
 
         try:
-            case = requests.create_request(request.user, line, request.data, meta={
+            case = case_requests.create_request(request.user, line, request.data, meta={
                 "now": timezone.now().isoformat(), "ip": _client_ip(request),
                 "user_agent": request.META.get("HTTP_USER_AGENT", ""),
             })
@@ -149,13 +152,13 @@ class _CaseActionView(_CustomerView):
 
 class SimTypeChangeConfirmView(_CaseActionView):
     def act(self, request, case):
-        return requests.confirm_request(request.user, case, request.data.get("quote"))
+        return case_requests.confirm_request(request.user, case, request.data.get("quote"))
 
 
 class SimTypeChangeCancelView(_CaseActionView):
     def act(self, request, case):
         version = request.data.get("expected_version")
-        return requests.cancel_request(request.user, case, int(version) if str(version or "").isdigit() else None)
+        return case_requests.cancel_request(request.user, case, int(version) if str(version or "").isdigit() else None)
 
 
 class SimTypeChangeReceiptView(_CaseActionView):
@@ -163,7 +166,7 @@ class SimTypeChangeReceiptView(_CaseActionView):
     throttle_scope = "sim_change_receipt"
 
     def act(self, request, case):
-        return requests.confirm_receipt(request.user, case, str(request.data.get("iccid") or ""))
+        return case_requests.confirm_receipt(request.user, case, str(request.data.get("iccid") or ""))
 
 
 class SimTypeChangeReportView(_CaseActionView):
@@ -171,7 +174,7 @@ class SimTypeChangeReportView(_CaseActionView):
     throttle_scope = "sim_change_report"
 
     def act(self, request, case):
-        return requests.report_unauthorised(request.user, case, str(request.data.get("note") or ""))
+        return case_requests.report_unauthorised(request.user, case, str(request.data.get("note") or ""))
 
 
 class SimTypeChangeEsimAccessView(_CustomerView):
