@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from .credentials import DELIVERY_MESSAGE, mask_iccid, mask_msisdn
 from .models import Order, Sim
 
 
@@ -113,46 +114,71 @@ class ReleaseSerializer(serializers.Serializer):
     cart_key = serializers.CharField()
 
 
+REDACTED_ESIM_FIELDS = {
+    # Kept as keys so existing pages don't break; never filled any more
+    # (CTO Directive 28 Nov 2026, R1). See apps/sims/credentials.py.
+    "esim_qr_image_url": None,
+    "esim_qr_value": "",
+    "esim_activation_code": "",
+    "esim_smdp_address": "",
+}
+
+
 class OrderSimSerializer(serializers.ModelSerializer):
     """One SIM within an order, for the order-detail / order-section view.
 
-    eSIM QR fields are only ever populated for eSIMs (`Sim.is_esim`); pSIM
-    lines always report `esim_qr_image_url: null` etc. — physical SIMs never
-    get a QR generated.
+    No installable eSIM credentials and no full identifiers: ICCID and MSISDN
+    are masked, the QR / LPA / activation-code fields are always empty, and
+    `esim_ready` says whether installation details were issued.
     """
 
     sim_type = serializers.CharField(source="sim_type_key", read_only=True)
-    esim_qr_image_url = serializers.SerializerMethodField()
+    iccid = serializers.SerializerMethodField()
+    msisdn = serializers.SerializerMethodField()
+    esim_ready = serializers.SerializerMethodField()
+    credential_delivery = serializers.SerializerMethodField()
 
     class Meta:
         model = Sim
         fields = [
             "iccid", "msisdn", "sim_type", "provisioning_status",
-            "inventory", "activated_at", "activation_transaction_id",
-            # eSIM QR / LPA — blank/null for pSIM lines.
-            "esim_qr_image_url", "esim_qr_value", "esim_activation_code",
-            "esim_smdp_address", "esim_qr_status", "esim_qr_emailed",
+            "inventory", "activated_at", "esim_qr_status", "esim_qr_emailed",
+            "esim_ready", "credential_delivery",
         ]
         read_only_fields = fields
 
-    def get_esim_qr_image_url(self, sim: Sim) -> str | None:
-        if not sim.is_esim or not sim.esim_qr_image:
-            return None
-        request = self.context.get("request")
-        url = sim.esim_qr_image.url
-        return request.build_absolute_uri(url) if request else url
+    def get_iccid(self, sim: Sim) -> str:
+        return mask_iccid(sim.iccid)
+
+    def get_msisdn(self, sim: Sim) -> str:
+        return mask_msisdn(sim.msisdn)
+
+    def get_esim_ready(self, sim: Sim) -> bool:
+        return bool(sim.is_esim and sim.esim_qr_value)
+
+    def get_credential_delivery(self, sim: Sim) -> str | None:
+        return DELIVERY_MESSAGE if sim.is_esim else None
+
+    def to_representation(self, sim):
+        data = super().to_representation(sim)
+        data.update(REDACTED_ESIM_FIELDS)
+        return data
 
 
 class OrderDetailSerializer(serializers.ModelSerializer):
-    """An order plus its assigned SIMs — what an 'order section' page needs."""
+    """An order plus its assigned SIMs — what an 'order section' page needs.
+
+    Customer-facing (owner only): the raw `assigned` snapshot and `errors`
+    (full identifiers, Transatel internals) are no longer returned.
+    """
 
     sims = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
         fields = [
-            "order_reference", "email", "billing_email", "user_id", "country_code",
-            "status", "assigned", "errors", "created_at", "updated_at", "sims",
+            "order_reference", "email", "billing_email", "country_code",
+            "status", "created_at", "updated_at", "sims",
         ]
         read_only_fields = fields
 
@@ -186,22 +212,19 @@ class OrderDetailSerializer(serializers.ModelSerializer):
                 # back to the order-time snapshot alone so the line still
                 # appears, just without live status or a QR image.
                 line = {
-                    "iccid": iccid,
-                    "msisdn": a.get("msisdn"),
+                    "iccid": mask_iccid(iccid),
+                    "msisdn": mask_msisdn(a.get("msisdn")),
                     "sim_type": a.get("sim_type"),
                     "provisioning_status": None,
                     "inventory": None,
                     "activated_at": None,
-                    "activation_transaction_id": a.get("transaction_id", ""),
-                    "esim_qr_image_url": None,
-                    "esim_qr_value": "",
-                    "esim_activation_code": "",
-                    "esim_smdp_address": "",
                     "esim_qr_status": "",
                     "esim_qr_emailed": False,
+                    "esim_ready": False,
+                    "credential_delivery": DELIVERY_MESSAGE if a.get("sim_type") == "esim" else None,
+                    **REDACTED_ESIM_FIELDS,
                 }
             line["transatelID"] = a.get("transatelID")
-            line["transaction_id"] = a.get("transaction_id")
             lines.append(line)
         return lines
 
@@ -259,8 +282,8 @@ class CustomerOrderSerializer(serializers.ModelSerializer):
                 # Sim row missing (re-imported/deleted since) — fall back to
                 # the order-time snapshot so the line still appears.
                 lines.append({
-                    "iccid": a.get("iccid"),
-                    "msisdn": a.get("msisdn") or "",
+                    "iccid": mask_iccid(a.get("iccid")),
+                    "msisdn": mask_msisdn(a.get("msisdn")),
                     "sim_type": a.get("sim_type") or "",
                     "network_status": "",
                     "activated_at": None,
@@ -273,8 +296,8 @@ class CustomerOrderSerializer(serializers.ModelSerializer):
 
     def _sim_line(self, order: Order, sim: Sim) -> dict:
         return {
-            "iccid": sim.iccid,
-            "msisdn": sim.msisdn,
+            "iccid": mask_iccid(sim.iccid),
+            "msisdn": mask_msisdn(sim.msisdn),
             "sim_type": sim.sim_type_key,
             "network_status": sim.provisioning_status,
             "activated_at": sim.activated_at,
@@ -285,21 +308,21 @@ class CustomerOrderSerializer(serializers.ModelSerializer):
         }
 
     def _esim_block(self, sim: Sim) -> dict | None:
-        """eSIM QR / LPA details; None for physical SIMs."""
+        """Whether the eSIM's installation details were issued; None for physical SIMs.
+
+        The details themselves are never returned here (CTO Directive
+        28 Nov 2026, R1); the keys stay, empty, so existing pages don't break.
+        """
         if not sim.is_esim:
             return None
-        qr_image_url = None
-        if sim.esim_qr_image:
-            request = self.context.get("request")
-            url = sim.esim_qr_image.url
-            qr_image_url = request.build_absolute_uri(url) if request else url
         return {
             "ready": bool(sim.esim_qr_value),
-            "qr_image_url": qr_image_url,
-            "lpa": sim.esim_qr_value,
-            "smdp_address": sim.esim_smdp_address,
-            "activation_code": sim.esim_activation_code,
+            "qr_image_url": None,
+            "lpa": "",
+            "smdp_address": "",
+            "activation_code": "",
             "status": sim.esim_qr_status,
+            "credential_delivery": DELIVERY_MESSAGE,
         }
 
     @staticmethod

@@ -128,6 +128,9 @@ class Sim(models.Model):
         ordering = ["provisioning_status", "-first_activation_date", "iccid"]
         verbose_name = "SIM"
         verbose_name_plural = "SIMs"
+        # Only named staff may see eSIM activation codes / QR images in the
+        # admin (CTO Directive 28 Nov 2026, R1). See apps/sims/credentials.py.
+        permissions = [("view_esim_credentials", "Can view eSIM installation credentials (QR / activation code)")]
 
     def __str__(self):
         return f"{self.iccid} ({self.msisdn or 'no MSISDN'})"

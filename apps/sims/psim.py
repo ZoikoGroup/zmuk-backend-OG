@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 
 from .contacts import customer_for
+from .credentials import mask_identifier
 from .emails import send_psim_details_email
 
 logger = logging.getLogger("apps.sims")
@@ -36,7 +37,7 @@ def deliver_details(sim) -> str:
 
     email, name = customer_for(sim)
     if not email:
-        logger.info("pSIM %s activated but no customer email on file yet.", sim.iccid)
+        logger.info("pSIM %s activated but no customer email on file yet.", mask_identifier(sim.iccid))
         return "no_email"
 
     sent = send_psim_details_email(email, name, sim, sim.order_reference)

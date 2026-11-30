@@ -1,5 +1,10 @@
+import base64
+
 from django import forms
 from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404
 from django.db import transaction
 from django.shortcuts import redirect, render
 from django.template.response import TemplateResponse
@@ -7,6 +12,7 @@ from django.urls import path, reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
+from . import credentials
 from .csv_import import CsvImportError, import_sims
 from .models import Order, Sim, SimReservation
 
@@ -45,7 +51,10 @@ class SimAdmin(admin.ModelAdmin):
         "imported_at", "activated_at", "activation_transaction_id",
         "esim_qr_preview", "esim_qr_fetched_at", "esim_qr_emailed",
         "psim_details_emailed",
+        # Credentials are never edited by hand.
+        "esim_qr_value", "esim_activation_code", "esim_smdp_address",
     )
+    CREDENTIAL_SECTION = "eSIM QR / LPA"
     fieldsets = (
         ("Identity", {
             "fields": ("iccid", "serial_number", "imsi", "msisdn", "type_of_sim", "sim_reference"),
@@ -81,15 +90,42 @@ class SimAdmin(admin.ModelAdmin):
         ("Bookkeeping", {"fields": ("imported_at",)}),
     )
 
+    def get_fieldsets(self, request, obj=None):
+        """Staff without `sims.view_esim_credentials` never see credential fields
+        (CTO Directive 28 Nov 2026, R1)."""
+        fieldsets = super().get_fieldsets(request, obj)
+        if credentials.can_view_credentials(request.user):
+            return fieldsets
+        return [fs for fs in fieldsets if fs[0] != self.CREDENTIAL_SECTION]
+
     @admin.display(description="QR code")
     def esim_qr_preview(self, obj):
-        if not obj.esim_qr_image:
+        if not (obj.esim_qr_image or obj.esim_qr_data_url):
             return "—"
+        # Served by the authenticated admin view, never the public /media/ route.
         return format_html(
             '<img src="{}" alt="eSIM QR" style="width:160px;height:160px;'
             'border:1px solid #ddd;border-radius:6px" />',
-            obj.esim_qr_image.url,
+            reverse("admin:sims_sim_esim_qr", args=[obj.pk]),
         )
+
+    def esim_qr_view(self, request, pk):
+        """The QR image, for staff with `sims.view_esim_credentials` only. Not cached."""
+        if not credentials.can_view_credentials(request.user):
+            raise PermissionDenied
+        sim = get_object_or_404(Sim, pk=pk)
+        png = None
+        if sim.esim_qr_image:
+            with sim.esim_qr_image.open("rb") as fh:
+                png = fh.read()
+        elif sim.esim_qr_data_url and "base64," in sim.esim_qr_data_url:
+            png = base64.b64decode(sim.esim_qr_data_url.split("base64,", 1)[1])
+        if not png:
+            raise Http404("No QR image for this SIM")
+        response = HttpResponse(png, content_type="image/png")
+        response["Cache-Control"] = "no-store"
+        response["Referrer-Policy"] = "no-referrer"
+        return response
 
     _STATUS_COLORS = {
         "Active": "#1a7f37",
@@ -111,6 +147,8 @@ class SimAdmin(admin.ModelAdmin):
         custom = [
             path("import-csv/", self.admin_site.admin_view(self.import_csv_view),
                  name="sims_sim_import_csv"),
+            path("<int:pk>/esim-qr/", self.admin_site.admin_view(self.esim_qr_view),
+                 name="sims_sim_esim_qr"),
         ]
         return custom + urls
 
@@ -215,7 +253,7 @@ class OrderAdmin(admin.ModelAdmin):
                 ))
                 continue
 
-            if sim and sim.esim_qr_image:
+            if sim and (sim.esim_qr_image or sim.esim_qr_data_url):
                 panels.append(format_html(
                     '<div style="display:inline-block;margin:8px;padding:14px;'
                     'border:1px solid #ddd;border-radius:8px;text-align:center;'
@@ -225,7 +263,7 @@ class OrderAdmin(admin.ModelAdmin):
                     '<code style="font-size:11px">{}</code><br/>'
                     '<span style="font-size:12px;color:#666">{}</span>'
                     "</div>",
-                    sim.esim_qr_image.url, iccid, msisdn or "",
+                    reverse("admin:sims_sim_esim_qr", args=[sim.pk]), iccid, msisdn or "",
                 ))
             else:
                 qr_status = sim.esim_qr_status if sim else ""
@@ -252,6 +290,13 @@ class OrderAdmin(admin.ModelAdmin):
             '<div style="display:flex;flex-wrap:wrap;gap:4px">{}</div>',
             joined_panels,
         )
+
+    def get_fieldsets(self, request, obj=None):
+        """The QR panel is shown only to staff with `sims.view_esim_credentials`."""
+        fieldsets = super().get_fieldsets(request, obj)
+        if credentials.can_view_credentials(request.user):
+            return fieldsets
+        return [fs for fs in fieldsets if fs[0] != "eSIM QR codes"]
 
     def has_add_permission(self, request):
         # Orders are only ever created by the checkout flow.

@@ -110,7 +110,9 @@ class MyOrdersViewTests(TestCase):
         self.assertEqual(esim["sim_type"], "esim")
         self.assertEqual(esim["network_status"], "Active")
         self.assertTrue(esim["esim"]["ready"])
-        self.assertEqual(esim["esim"]["lpa"], "LPA:1$smdp.example$ABC")
+        # R1: installation details are never returned here.
+        self.assertEqual(esim["esim"]["lpa"], "")
+        self.assertEqual(esim["esim"]["activation_code"], "")
         self.assertIsNone(esim["esim"]["qr_image_url"])
         times = [e["at"] for e in esim["events"]]
         self.assertEqual(times, sorted(times))
@@ -128,12 +130,11 @@ class MyOrdersViewTests(TestCase):
 
         self.assertEqual(len(sims), 2)
         fallback = sims[1]
-        self.assertEqual(fallback["iccid"], "8944122666635921879")
-        self.assertEqual(fallback["msisdn"], "+447421115993")
+        self.assertEqual(fallback["iccid"], "…1879")
+        self.assertEqual(fallback["msisdn"], "•••• ••5993")
         self.assertIsNone(fallback["esim"])
 
-    def test_existing_by_user_endpoint_unchanged(self):
-        response = APIClient().post("/api/v1/sims/orders/by-user/",
-                                    {"email": "lamarr@example.com"}, format="json")
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("errors", response.data["orders"][0])
+    def test_identifiers_are_masked(self):
+        esim, psim = self.client.get(MY_ORDERS_URL).data["orders"][0]["sims"]
+        self.assertEqual((esim["iccid"], esim["msisdn"]), ("…2940", "•••• ••2641"))
+        self.assertEqual(psim["iccid"], "…1879")

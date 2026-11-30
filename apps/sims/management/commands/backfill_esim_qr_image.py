@@ -1,70 +1,24 @@
-"""Backfill `Sim.esim_qr_image` from an already-stored `esim_qr_data_url`.
+"""DISABLED: used to write eSIM QR PNG files into media storage.
 
-For SIMs whose QR was fetched *before* MEDIA_ROOT/MEDIA_URL were configured,
-`esim_qr_data_url` (the base64 text) is already saved but `esim_qr_image`
-(the file) never got written. This re-saves the file from that existing
-base64 data — no Transatel call needed, so it's safe to run repeatedly.
-
-    python manage.py backfill_esim_qr_image
-    python manage.py backfill_esim_qr_image --iccid 89443042333290956010
-    python manage.py backfill_esim_qr_image --force   # also overwrite existing files
+CTO Directive 28 Nov 2026 (R1 / U3): QR images saved as
+media/esim_qr/YYYY/MM/<ICCID>.png were publicly reachable at guessable URLs.
+No QR image files may be created any more; customers will retrieve eSIM
+details through the secure service (R2), and existing files are cleaned up
+under the audited R3 plan. This command now refuses to run.
 """
 
-from __future__ import annotations
-
-import base64
-
-from django.core.files.base import ContentFile
-from django.core.management.base import BaseCommand
-from django.db.models import Q
-
-from apps.sims.models import Sim
-
-
-def _decode_png(data_url: str) -> bytes | None:
-    if not data_url or "base64," not in data_url:
-        return None
-    try:
-        return base64.b64decode(data_url.split("base64,", 1)[1])
-    except Exception:
-        return None
+from django.core.management.base import BaseCommand, CommandError
 
 
 class Command(BaseCommand):
-    help = "Backfill Sim.esim_qr_image from an already-stored esim_qr_data_url."
+    help = "Disabled (CTO Directive 28 Nov 2026): eSIM QR image files are no longer written."
 
     def add_arguments(self, parser):
         parser.add_argument("--iccid", type=str, default="")
-        parser.add_argument(
-            "--force", action="store_true",
-            help="Re-save even if esim_qr_image is already set.",
+        parser.add_argument("--force", action="store_true")
+
+    def handle(self, *args, **options):
+        raise CommandError(
+            "backfill_esim_qr_image is disabled: eSIM QR image files must not be written "
+            "(CTO Directive 28 Nov 2026, R1/U3)."
         )
-
-    def handle(self, *args, **opts):
-        qs = Sim.objects.exclude(esim_qr_data_url="").filter(
-            Q(type_of_sim__icontains="euicc") | Q(type_of_sim__icontains="esim")
-        )
-        if not opts["force"]:
-            qs = qs.filter(esim_qr_image="")
-        if opts["iccid"]:
-            qs = qs.filter(iccid=opts["iccid"])
-
-        total = qs.count()
-        if not total:
-            self.stdout.write("Nothing to backfill.")
-            return
-
-        saved = skipped = 0
-        for sim in qs.iterator():
-            png = _decode_png(sim.esim_qr_data_url)
-            if not png:
-                self.stderr.write(self.style.WARNING(
-                    f"{sim.iccid}: esim_qr_data_url present but not decodable — skipped"
-                ))
-                skipped += 1
-                continue
-            sim.esim_qr_image.save(f"{sim.iccid}.png", ContentFile(png), save=True)
-            saved += 1
-            self.stdout.write(self.style.SUCCESS(f"{sim.iccid}: image saved"))
-
-        self.stdout.write(f"Done. saved={saved} skipped={skipped} of {total}.")

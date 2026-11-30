@@ -14,6 +14,9 @@ from apps.sims.models import Sim
 TEST_KEYS = override_settings(
     SIM_CHANGE_FINGERPRINT_KEY="k" * 40,
     SIM_CHANGE_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+    # Most tests exercise the swap flow, so the pilot window is open here;
+    # test_commands checks the closed (default) state explicitly.
+    SIM_CHANGE_MANUAL_SWAPS_ENABLED=True,
 )
 
 S = SimTypeChangeCase.Status

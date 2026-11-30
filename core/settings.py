@@ -568,6 +568,13 @@ SIM_CHANGE_FEES_ENABLED = os.getenv("SIM_CHANGE_FEES_ENABLED", "False") == "True
 # Lines claimed from legacy accounts (source=legacy_claim) may request a change.
 SIM_CHANGE_LEGACY_CLAIMS_ENABLED = os.getenv("SIM_CHANGE_LEGACY_CLAIMS_ENABLED", "False") == "True"
 
+# Manual Auriga swaps (Phase 1). OFF = emergency stop / no authorised pilot
+# window: no new swap can be authorised or recorded as executed; swaps already
+# submitted keep reconciling. Turn on only for a separately authorised,
+# controlled pilot window (CTO Directive 28 Nov 2026, §7–8). Independent of
+# SIM_CHANGE_SUPPLIER_WRITES_ENABLED (automated API writes, Phase 2).
+SIM_CHANGE_MANUAL_SWAPS_ENABLED = os.getenv("SIM_CHANGE_MANUAL_SWAPS_ENABLED", "False") == "True"
+
 # Fixed tenant for this UK deployment (Addendum v2.1 B2). Server-controlled,
 # never taken from a request.
 SIM_CHANGE_TENANT = os.getenv("SIM_CHANGE_TENANT", "ZMUK")

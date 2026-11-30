@@ -32,6 +32,13 @@ class AuthoriseSwapTests(TestCase):
         self.assertEqual(ctx.exception.code, "SEPARATION_OF_DUTIES")
         self.assertFalse(ProviderCommand.objects.exists())
 
+    @override_settings(SIM_CHANGE_MANUAL_SWAPS_ENABLED=False)
+    def test_emergency_stop_blocks_new_authorisation(self):
+        with self.assertRaises(TransitionError) as ctx:
+            commands.authorise_swap(self.case, authoriser=self.staff.authoriser)
+        self.assertEqual(ctx.exception.code, "SWAPS_PAUSED")
+        self.assertFalse(ProviderCommand.objects.exists())
+
     def test_only_reserved_cases_can_be_authorised(self):
         commands.authorise_swap(self.case, authoriser=self.staff.authoriser)
         with self.assertRaises(TransitionError) as ctx:  # second authorisation for the same case
@@ -95,6 +102,22 @@ class ManualExecutionTests(TestCase):
         with self.assertRaises(TransitionError) as ctx:
             self._execute(self.staff.executor, ticket=" ")
         self.assertEqual(ctx.exception.code, "TICKET_REQUIRED")
+
+    def test_emergency_stop_blocks_new_execution(self):
+        with override_settings(SIM_CHANGE_MANUAL_SWAPS_ENABLED=False):
+            with self.assertRaises(TransitionError) as ctx:
+                self._execute(self.staff.executor)
+        self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("SWAPS_PAUSED", 503))
+        self.command.refresh_from_db()
+        self.assertEqual(self.command.status, "PENDING")
+
+    def test_emergency_stop_leaves_submitted_swaps_alone(self):
+        self._execute(self.staff.executor)
+        with override_settings(SIM_CHANGE_MANUAL_SWAPS_ENABLED=False):
+            from apps.sim_change.services.transitions import transition
+            self.case.refresh_from_db()
+            case = transition(self.case, S.RECONCILIATION_REQUIRED, source="system")  # still reconcilable
+        self.assertEqual(case.status, S.RECONCILIATION_REQUIRED)
 
     def test_cannot_record_execution_twice(self):
         self._execute(self.staff.executor)

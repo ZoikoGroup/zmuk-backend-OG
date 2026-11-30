@@ -36,9 +36,30 @@ def _require_staff(user, what):
         raise TransitionError("STAFF_REQUIRED", f"A signed-in member of staff must {what}.", 403)
 
 
+def manual_swaps_open() -> bool:
+    return bool(getattr(settings, "SIM_CHANGE_MANUAL_SWAPS_ENABLED", False))
+
+
+def _require_swap_window():
+    """Emergency stop / controlled pilot window (CTO Directive 28 Nov 2026, §7–8).
+
+    While closed, no new swap can be authorised or recorded as executed.
+    Swaps already submitted are unaffected: reconciliation and supplier reads
+    carry on, so nothing in flight is corrupted.
+    """
+    if not manual_swaps_open():
+        raise TransitionError(
+            "SWAPS_PAUSED",
+            "SIM swaps are paused (no authorised pilot window or emergency stop). If you already carried out "
+            "this swap in Auriga, tell the Security lead immediately.",
+            503,
+        )
+
+
 def authorise_swap(case: SimTypeChangeCase, *, authoriser, reason: str = "",
                    channel: str = ProviderCommand.Channel.MANUAL_AURIGA) -> ProviderCommand:
     _require_staff(authoriser, "authorise the swap")
+    _require_swap_window()
     with transaction.atomic():
         case = SimTypeChangeCase.objects.select_for_update().get(pk=case.pk)
         if case.status != S.STOCK_RESERVED:
@@ -66,6 +87,7 @@ def record_manual_execution(command: ProviderCommand, *, executor, target_iccid:
                             ticket_reference: str, correlation_id: str = "") -> ProviderCommand:
     """Record that Network Ops executed the Auriga swap for this command."""
     _require_staff(executor, "record the swap")
+    _require_swap_window()
     if not ticket_reference.strip():
         raise TransitionError("TICKET_REQUIRED", "Record the authorised ticket reference.", 422)
     with transaction.atomic():
