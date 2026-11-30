@@ -25,6 +25,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.sims import reservations
+from apps.sims.credentials import mask_identifier
 from apps.sims.esim import deliver_qr
 from apps.sims.models import Order as SimOrder
 from apps.sims.models import Sim, SimReservation
@@ -150,7 +151,8 @@ def _deliver(service, sim: Sim):
     try:
         deliver_qr(service, sim) if sim.is_esim else deliver_details(sim)
     except Exception:
-        logger.warning("Inline SIM delivery failed for %s; scheduled job will retry", sim.iccid, exc_info=True)
+        logger.warning("Inline SIM delivery failed for SIM %s; scheduled job will retry", mask_identifier(sim.iccid),
+                       exc_info=True)
 
 
 def _activate(order: AddLineOrder, sim: Sim, service) -> str:

@@ -3,8 +3,7 @@ import os
 from django.contrib import admin
 from django.urls import path, include, re_path
 from django.http import HttpResponse
-from django.conf import settings
-from django.views.static import serve
+from apps.sims.media import serve_public_media
 
 def home(request):
     return HttpResponse("ZoikomobileUK Django API is running")
@@ -43,6 +42,7 @@ path("api/", include("apps.contact.urls")),
     path("api/v1/lines/", include("apps.add_line.urls")),  # Add a New Number: lines, eligibility, checkout, porting
     path("api/v1/", include("apps.roaming.urls")),  # Roaming & Travel: destinations, lines/<id>/roaming-quote/
     path("api/v1/", include("apps.offers.urls")),  # Latest offers: limited-time offer cards (offers/)
+    path("api/v1/", include("apps.sim_change.urls")),  # Change SIM type (CT-005): lines/<id>/sim-type-options|changes, sim-type-changes/<id>/
     path("api/v1/payment-methods/", include("apps.payment_methods.urls")),  # Saved cards: list, add (SetupIntent), default, remove, webhook
     path("api/", include("apps.enterprise.urls")),
     path("api/", include("apps.public_sector.urls")),
@@ -62,10 +62,8 @@ path("api/", include("apps.contact.urls")),
 USE_S3 = os.getenv("USE_S3", "False") == "True"
 
 if not USE_S3:
+    # eSIM QR images (media/esim_qr/…) are never served publicly
+    # (CTO Directive 28 Nov 2026, R1 / U3); the rest of MEDIA_ROOT is.
     urlpatterns += [
-        re_path(
-            r"^media/(?P<path>.*)$",
-            serve,
-            {"document_root": settings.MEDIA_ROOT},
-        ),
+        re_path(r"^media/(?P<path>.*)$", serve_public_media),
     ]

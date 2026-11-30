@@ -21,6 +21,8 @@ import logging
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 
+from .credentials import mask_identifier
+
 logger = logging.getLogger("apps.sims")
 
 
@@ -95,19 +97,12 @@ def send_esim_qr_email(to_email: str, name: str, sim, order_reference: str = "")
         if png:
             msg.attach("zoiko-esim-qr.png", png, "image/png")
         msg.send(fail_silently=False)
-        logger.info("eSIM QR emailed to %s (ICCID %s).", to_email, sim.iccid)
-        print(f"[SIM] eSIM QR emailed to {to_email} (ICCID {sim.iccid}).")
+        # No recipient, full identifiers or activation details in logs
+        # (CTO Directive 28 Nov 2026, R1).
+        logger.info("eSIM QR email sent for SIM %s.", mask_identifier(sim.iccid))
         return True
     except Exception as exc:
-        line = "=" * 60
-        print(line)
-        print("[SIM] eSIM QR email could NOT be sent — details below.")
-        print(f"[SIM] Send error: {type(exc).__name__}: {exc}")
-        print(f"[SIM] To:    {to_email}")
-        print(f"[SIM] ICCID: {sim.iccid}")
-        print(f"[SIM] LPA:   {lpa}")
-        print(line)
-        logger.error("eSIM QR email failed for %s: %s", to_email, exc)
+        logger.error("eSIM QR email failed for SIM %s: %s", mask_identifier(sim.iccid), type(exc).__name__)
         return False
 
 
@@ -153,18 +148,8 @@ def send_psim_details_email(to_email: str, name: str, sim, order_reference: str 
         msg = EmailMultiAlternatives(subject, text, _from_email(), [to_email])
         msg.attach_alternative(html, "text/html")
         msg.send(fail_silently=False)
-        logger.info("pSIM details emailed to %s (ICCID %s).", to_email, sim.iccid)
-        print(f"[SIM] pSIM details emailed to {to_email} (ICCID {sim.iccid}).")
+        logger.info("pSIM details email sent for SIM %s.", mask_identifier(sim.iccid))
         return True
     except Exception as exc:
-        line = "=" * 60
-        print(line)
-        print("[SIM] pSIM details email could NOT be sent — details below.")
-        print(f"[SIM] Send error: {type(exc).__name__}: {exc}")
-        print(f"[SIM] To:     {to_email}")
-        print(f"[SIM] ICCID:  {sim.iccid}")
-        print(f"[SIM] IMSI:   {sim.imsi}")
-        print(f"[SIM] MSISDN: {sim.msisdn}")
-        print(line)
-        logger.error("pSIM details email failed for %s: %s", to_email, exc)
+        logger.error("pSIM details email failed for SIM %s: %s", mask_identifier(sim.iccid), type(exc).__name__)
         return False

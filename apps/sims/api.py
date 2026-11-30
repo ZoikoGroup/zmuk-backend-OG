@@ -20,13 +20,13 @@ from __future__ import annotations
 import logging
 import time
 
-from django.db.models import Q
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import reservations
+from .credentials import orders_owned_by
 from .esim import deliver_qr
 from .psim import deliver_details
 from .models import Order, Sim
@@ -365,43 +365,47 @@ class SimOrderView(APIView):
 
 
 class OrderDetailView(APIView):
-    """GET /api/v1/sims/orders/<order_reference>/  → one order + its SIMs.
+    """GET /api/v1/sims/orders/<order_reference>/  → one of the caller's orders.
 
-    Feeds the storefront's "order section" (order confirmation / order
-    history page): per SIM line it includes the eSIM QR image URL (saved to
-    media storage by `apps.sims.esim.deliver_qr`) alongside the LPA string and
-    activation code — populated for eSIMs only. pSIM lines carry the same
-    shape with those fields as `null`, since no QR is ever generated for a
-    physical SIM.
+    CTO Directive 28 Nov 2026 (R1, U2): login required and the order must
+    belong to the logged-in account (`credentials.orders_owned_by`). Anyone
+    else gets 404, so the reference alone reveals nothing. No eSIM
+    credentials or full identifiers are returned.
     """
 
+    permission_classes = [IsAuthenticated]
+
     def get(self, request, order_reference):
-        order = Order.objects.filter(order_reference=order_reference).first()
+        order = orders_owned_by(request.user, Order.objects.filter(order_reference=order_reference)).first()
         if not order:
             return Response(
                 {"success": False, "message": "Order not found."},
                 status=status.HTTP_404_NOT_FOUND,
             )
         data = OrderDetailSerializer(order, context={"request": request}).data
-        return Response({"success": True, "order": data})
+        response = Response({"success": True, "order": data})
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class OrdersByUserView(APIView):
-    """POST /api/v1/sims/orders/by-user/  { email }  → that user's orders.
+    """POST /api/v1/sims/orders/by-user/  → the logged-in customer's own orders.
 
-    Same shape as `OrderDetailView`, one entry per order, most recent first.
+    CTO Directive 28 Nov 2026 (R1, U1): login required. Any `email` /
+    `logged_user` in the body is ignored — an email address never proves
+    ownership — and the customer comes from the token. Kept at the same path
+    so the storefront keeps working once it sends the account token.
     """
 
+    permission_classes = [IsAuthenticated]
+    MAX_ORDERS = 50
+
     def post(self, request):
-        email = (request.data.get("email") or request.data.get("logged_user") or "").strip()
-        if not email:
-            return Response(
-                {"success": False, "message": "email is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        orders = Order.objects.filter(email__iexact=email)
+        orders = orders_owned_by(request.user, Order.objects.all()).order_by("-created_at")[: self.MAX_ORDERS]
         data = OrderDetailSerializer(orders, many=True, context={"request": request}).data
-        return Response({"success": True, "orders": data})
+        response = Response({"success": True, "orders": data})
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class MyOrdersView(APIView):
@@ -418,13 +422,8 @@ class MyOrdersView(APIView):
     MAX_ORDERS = 50
 
     def get(self, request):
-        email = (request.user.email or "").strip()
-        if not email:
-            # A blank email would match every order saved without one.
-            return Response({"success": True, "count": 0, "orders": []})
-
-        orders = Order.objects.filter(
-            Q(email__iexact=email) | Q(billing_email__iexact=email)
-        ).order_by("-created_at")[: self.MAX_ORDERS]
+        orders = orders_owned_by(request.user, Order.objects.all()).order_by("-created_at")[: self.MAX_ORDERS]
         data = CustomerOrderSerializer(orders, many=True, context={"request": request}).data
-        return Response({"success": True, "count": len(data), "orders": data})
+        response = Response({"success": True, "count": len(data), "orders": data})
+        response["Cache-Control"] = "no-store"
+        return response
