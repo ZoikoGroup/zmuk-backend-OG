@@ -2,6 +2,7 @@ import logging
 from decimal import InvalidOperation
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import F
 from django.core.mail import EmailMultiAlternatives
 from django.http import HttpResponse, JsonResponse
@@ -15,6 +16,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework import status
 from .serializers import BqOrderSerializer
 from .models import BqOrder, CheckoutPayment
+from . import sim_fulfilment
 from .pricing import CheckoutError, money, price_cart
 from apps.coupons.models import Coupon, CouponUsage
 from apps.payment_methods import services as payment_methods
@@ -337,6 +339,9 @@ class CheckoutOrderStatusView(APIView):
             "status": payment.status,        # pending | paid | failed
             "processed": payment.processed,  # true once order rows exist
             "stripe_payment_intent_id": payment.stripe_payment_intent_id or "",
+            # SIM activation on Transatel: "" (no SIM plans / older order) |
+            # pending | processing | done | failed | needs_review | manual.
+            "sim_status": payment.sim_status,
         })
 
 
@@ -420,37 +425,60 @@ def _record_coupon_usage(payment: CheckoutPayment):
 
 
 def _process_checkout_payment(payment: CheckoutPayment):
-    """Split the paid cart into SIM orders + BqOrders, then send receipt email.
-    Idempotent — safe to call twice (webhook + confirm-poll can both land)."""
+    """Split the paid cart into SIM orders + BqOrders, send the receipt, and
+    start activating the SIMs on Transatel (apps/orders/sim_fulfilment.py).
+
+    Idempotent and race-safe: the webhook and the page's confirm call often
+    land at the same moment, so the payment row is locked and only the first
+    caller creates the order rows, sends the emails and starts the SIMs.
+    `payment` is refreshed from the database before returning.
+    """
     if payment.processed:
         return
 
     from apps.sim_orders.models import SimCartOrder
 
-    data = payment.payload or {}
-    cart = data.get("cart", [])
+    with transaction.atomic():
+        locked = CheckoutPayment.objects.select_for_update().get(pk=payment.pk)
+        if locked.processed:
+            payment.refresh_from_db()
+            return
 
-    def is_sim(item):
-        st = str(item.get("simType") or item.get("metadata", {}).get("simType") or "").lower()
-        return "esim" in st or "psim" in st
+        data = locked.payload or {}
+        cart = data.get("cart", [])
 
-    sim_lines = [i for i in cart if is_sim(i)]
-    other_lines = [i for i in cart if not is_sim(i)]
+        def is_sim(item):
+            st = str(item.get("simType") or item.get("metadata", {}).get("simType") or "").lower()
+            return "esim" in st or "psim" in st
 
-    if sim_lines:
-        SimCartOrder.objects.create(
-            email=payment.email,
-            customer_name=f"{data.get('billingAddress', {}).get('firstName', '')} "
-                           f"{data.get('billingAddress', {}).get('lastName', '')}".strip(),
-            order_type="sim",
-            raw_data={**data, "cart": sim_lines},
-        )
+        sim_lines = [i for i in cart if is_sim(i)]
+        other_lines = [i for i in cart if not is_sim(i)]
 
-    if other_lines:
-        BqOrder.objects.create(raw_data={**data, "cart": other_lines})
+        if sim_lines:
+            SimCartOrder.objects.create(
+                email=locked.email,
+                customer_name=f"{data.get('billingAddress', {}).get('firstName', '')} "
+                               f"{data.get('billingAddress', {}).get('lastName', '')}".strip(),
+                order_type="sim",
+                # checkout_order_ref links this row back to its payment.
+                raw_data={**data, "cart": sim_lines, "checkout_order_ref": locked.order_ref},
+            )
 
-    payment.processed = True
-    payment.save(update_fields=["processed"])
+        if other_lines:
+            BqOrder.objects.create(raw_data={**data, "cart": other_lines})
+
+        locked.processed = True
+        update_fields = ["processed", "updated_at"]
+        if sim_fulfilment.sim_plan_lines(data):
+            # Activate the SIMs on the server — never rely on the browser.
+            locked.sim_status = CheckoutPayment.SIM_PENDING
+            update_fields.append("sim_status")
+        locked.save(update_fields=update_fields)
+
+        if locked.sim_status == CheckoutPayment.SIM_PENDING:
+            sim_fulfilment.dispatch(locked.pk)  # runs after this transaction commits
+
+    payment.refresh_from_db()
 
     # Count the coupon as used only once the order is paid (limit / once per customer).
     _record_coupon_usage(payment)

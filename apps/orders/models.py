@@ -52,6 +52,35 @@ class CheckoutPayment(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     payload = models.JSONField()  # full { billingAddress, shippingAddress, cart, totals, coupon }
     processed = models.BooleanField(default=False)  # true once order rows are created
+
+    # ── SIM fulfilment (apps.orders.sim_fulfilment) ──────────────────────
+    # Whether the SIMs this payment bought were activated on Transatel. Set to
+    # "pending" when a paid order with SIM plan lines is processed; blank for
+    # orders with no SIM plans and for every payment made before this existed,
+    # so older orders (some fixed by hand) are never activated automatically.
+    SIM_NONE = ""
+    SIM_PENDING = "pending"
+    SIM_PROCESSING = "processing"
+    SIM_DONE = "done"
+    SIM_FAILED = "failed"            # nothing activated; retried automatically up to a limit
+    SIM_REVIEW = "needs_review"      # unclear or partial result; a person must check
+    SIM_MANUAL = "manual"            # handled by hand by the team
+    SIM_STATUS_CHOICES = [
+        (SIM_NONE, "Not applicable"),
+        (SIM_PENDING, "Pending"),
+        (SIM_PROCESSING, "Processing"),
+        (SIM_DONE, "Done"),
+        (SIM_FAILED, "Failed"),
+        (SIM_REVIEW, "Needs review"),
+        (SIM_MANUAL, "Handled manually"),
+    ]
+    sim_status = models.CharField(
+        max_length=16, choices=SIM_STATUS_CHOICES, default=SIM_NONE, blank=True, db_index=True
+    )
+    sim_attempts = models.PositiveSmallIntegerField(default=0)
+    sim_attempted_at = models.DateTimeField(null=True, blank=True)
+    sim_last_error = models.TextField(blank=True, default="")
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

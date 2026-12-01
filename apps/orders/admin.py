@@ -55,14 +55,15 @@ class BqOrderAdmin(admin.ModelAdmin):
 class CheckoutPaymentAdmin(admin.ModelAdmin):
     list_display = (
         "order_ref", "email", "amount_display", "status",
-        "processed", "created_at",
+        "processed", "sim_status", "created_at",
     )
-    list_filter = ("status", "processed", "created_at")
+    list_filter = ("status", "processed", "sim_status", "created_at")
     search_fields = ("order_ref", "email", "stripe_payment_intent_id")
     ordering = ("-created_at",)
     readonly_fields = (
         "order_ref", "stripe_payment_intent_id", "created_at",
         "updated_at", "formatted_payload",
+        "sim_attempts", "sim_attempted_at", "sim_last_error",
     )
 
     fieldsets = (
@@ -72,6 +73,14 @@ class CheckoutPaymentAdmin(admin.ModelAdmin):
                 "status", "processed", "stripe_payment_intent_id",
                 "created_at", "updated_at",
             ),
+        }),
+        ("SIM activation (Transatel)", {
+            "description": (
+                "Set by the server after payment. If an alert says the order needs review: "
+                "check Transatel first, then set Sim status to 'Handled manually' "
+                "(fixed by hand) or 'Pending' (let the server try again)."
+            ),
+            "fields": ("sim_status", "sim_attempts", "sim_attempted_at", "sim_last_error"),
         }),
         ("Full Cart / Billing Payload", {
             "classes": ("collapse",),

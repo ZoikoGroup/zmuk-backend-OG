@@ -84,3 +84,33 @@ def notify_team_of_purchase(kind, order_ref, customer_email, total,
     except Exception:
         logger.exception("Could not send purchase alert for %s", order_ref)
         return False
+
+
+def notify_team_of_sim_problem(order_ref, customer_email, status_label, detail, next_step):
+    """Email the team that a paid order's SIM was not activated. Never raises."""
+    try:
+        lines = [
+            "A customer has paid, but their SIM order was not completed on Transatel.",
+            "",
+            f"Order reference: {_clean(order_ref)}",
+            f"Customer email: {_clean(customer_email)}",
+            f"SIM status: {_clean(status_label)}",
+            f"Details: {_clean(detail) or '-'}",
+            "",
+            f"What to do: {_clean(next_step)}",
+            "",
+            "Find the order in Django admin: Orders > Checkout payments > search the order reference.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ]
+        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "noreply@zoikomobile.co.uk"
+        EmailMessage(
+            subject=f"ACTION NEEDED: SIM not activated for {_clean(order_ref)} - {_clean(status_label)}",
+            body="\n".join(lines),
+            from_email=from_email,
+            to=purchase_recipients(),
+        ).send(fail_silently=False)
+        logger.info("SIM problem alert sent for %s", _clean(order_ref))
+        return True
+    except Exception:
+        logger.exception("Could not send SIM problem alert for %s", order_ref)
+        return False

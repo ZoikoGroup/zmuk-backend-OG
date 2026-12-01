@@ -5,11 +5,12 @@ Endpoints (see urls.py):
     GET  /api/v1/sims/availability/?sim_type=esim   → { esim: N, psim: M }
     POST /api/v1/sims/reserve/                       → place a cart hold
     POST /api/v1/sims/release/                       → release a cart hold
-    POST /api/v1/sim-orders/                         → reserve + activate SIMs
+    POST /api/v1/sims/sim-orders/                    → reserve + activate SIMs (staff only)
 
-The last endpoint replaces the checkout's old BT-era order route. It runs the
-persist-first-then-activate flow: reserve a SIM per line, stamp the order
-reference, then run the subscriber flow against the Transatel API —
+Paid checkouts are fulfilled by the server itself (apps.orders.sim_fulfilment),
+which runs the same flow as the last endpoint (apps.sims.fulfilment): reserve a
+SIM per line, stamp the order reference, then run the subscriber flow against
+the Transatel API —
     check status by SIM serial → activate (or /modify) with the plan's
     `transatelID` as the package code → push the customer's contact info from
     the billing address to /contact-info.
@@ -18,18 +19,16 @@ reference, then run the subscriber flow against the Transatel API —
 from __future__ import annotations
 
 import logging
-import time
 
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import reservations
 from .credentials import orders_owned_by
-from .esim import deliver_qr
-from .psim import deliver_details
-from .models import Order, Sim
+from .fulfilment import place_sim_order
+from .models import Order
 from .serializers import (
     CustomerOrderSerializer,
     LatestAvailableSimSerializer,
@@ -38,9 +37,6 @@ from .serializers import (
     ReserveSerializer,
     SimOrderSerializer,
 )
-from .transatel import TransatelError, get_service
-from .transatel.exceptions import TransatelNotConfigured
-from .transatel.service import build_subscriber_info
 
 logger = logging.getLogger("apps.sims")
 
@@ -167,9 +163,17 @@ class ReleaseView(APIView):
 
 
 class SimOrderView(APIView):
-    """Reserve, assign, and activate SIMs for a checkout order.
+    """Reserve, assign, and activate SIMs for an order (staff only).
 
-    Flow per line item (matching the plugin's checkout path):
+    POST /api/v1/sims/sim-orders/
+
+    Paid website checkouts no longer need this endpoint: the server places the
+    SIM order itself once Stripe confirms the payment
+    (`apps.orders.sim_fulfilment`). It stays for staff — manual recovery of an
+    order — and is closed to everyone else, since it activates live SIMs and
+    has no link to a payment.
+
+    Flow per line item (see `apps.sims.fulfilment.place_sim_order`):
 
         1. reserve `quantity` SIMs of the line's `simType` from inventory;
         2. assign them to `order_reference` (PENDING → RESERVED);
@@ -178,189 +182,33 @@ class SimOrderView(APIView):
            `transatelID`, then push the customer's contact info to /contact-info.
     """
 
+    permission_classes = [IsAdminUser]
+
     def post(self, request):
         s = SimOrderSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        data = s.validated_data
 
-        order_reference = data.get("order_reference") or f"ZK-{int(time.time())}"
-        country_code = data.get("country_code") or ""
+        result = place_sim_order(s.validated_data, payload=request.data)
 
-        # Build the contact-info block once for the whole order (billing address).
-        subscriber_info = build_subscriber_info(data)
-
-        # Recipient for fulfilment emails (eSIM QR / pSIM ICCID-IMSI-MSISDN):
-        # the checkout's billing-address email, falling back to the top-level
-        # order email if the billing address didn't include one.
-        billing = data.get("billing") or {}
-        billing_email = billing.get("email") or data.get("email") or ""
-
-        # Save the order as soon as it's received, before touching Transatel,
-        # so a durable record exists even if activation fails outright.
-        # `update_or_create` makes this idempotent on retried `order_reference`s.
-        order, _created = Order.objects.update_or_create(
-            order_reference=order_reference,
-            defaults={
-                "email": data.get("email") or "",
-                "billing_email": billing_email,
-                "user_id": str(data.get("user_id") or ""),
-                "country_code": country_code,
-                "payload": request.data,
-                "subscriber": subscriber_info,
-                "status": Order.STATUS_RECEIVED,
-            },
-        )
-
-        try:
-            service = get_service()
-        except TransatelNotConfigured as exc:
-            order.status = Order.STATUS_FAILED
-            order.errors = [str(exc)]
-            order.save(update_fields=["status", "errors", "updated_at"])
+        if result.not_configured:
             return Response(
-                {"success": False, "message": str(exc)},
+                {"success": False, "message": result.not_configured},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        assigned = []
-        errors = []
-
-        for item in data["items"]:
-            sim_type = item["simType"]
-            package_code = item["transatelID"]
-            quantity = item["quantity"]
-            cart_key = item.get("cartKey") or f"{order_reference}-{package_code}"
-
-            # 1) Reserve inventory for this line.
-            try:
-                sim_ids = reservations.reserve_sims(
-                    sim_type, quantity, cart_key, session_id=order_reference
-                )
-            except reservations.InsufficientInventory as exc:
-                errors.append(str(exc))
-                continue
-
-            # 2) Assign the reserved SIMs to this order.
-            sims = reservations.assign_to_order(sim_ids, order_reference)
-
-            # 3) Run the subscriber flow for each SIM.
-            for sim in sims:
-                serial = sim.serial_number or sim.iccid
-                try:
-                    result = service.activate_order_sim(
-                        serial_number=serial,
-                        package_code=package_code,
-                        order_reference=order_reference,
-                        country_code=country_code,
-                        subscriber_info=subscriber_info,
-                    )
-                    tx_id = result.get("transaction_id", "")
-                    reservations.mark_activated(sim, transaction_id=tx_id)
-
-                    # Persist the MSISDN Transatel reports back, if we didn't
-                    # already have it from the park import.
-                    msisdn = result.get("msisdn") or sim.msisdn
-                    if msisdn and msisdn != sim.msisdn:
-                        sim.msisdn = msisdn
-                        sim.save(update_fields=["msisdn"])
-
-                    contact = result.get("contact")
-                    contact_status = (
-                        contact.get("status") if isinstance(contact, dict) else None
-                    )
-                    if contact_status == "error":
-                        # Activation succeeded but the contact push failed —
-                        # surface it as a soft error without failing the order.
-                        errors.append(
-                            f"{sim.iccid}: contact-info not updated "
-                            f"({contact.get('detail', 'unknown error')})"
-                        )
-                    elif contact_status == "pending":
-                        # SIM still provisioning; contact-info deferred, not failed.
-                        # Stash the contact block so `push_pending_contact` can
-                        # complete it once the SIM goes Active.
-                        sim.pending_contact = subscriber_info or None
-                        sim.save(update_fields=["pending_contact"])
-                        errors.append(
-                            f"{sim.iccid}: contact-info deferred "
-                            f"(SIM still provisioning — retry once active)"
-                        )
-
-                    assigned.append({
-                        "iccid": sim.iccid,
-                        "msisdn": msisdn,
-                        "sim_type": sim.sim_type_key,
-                        "transatelID": package_code,
-                        "transaction_id": tx_id,
-                        "prior_status": result.get("prior_status", ""),
-                        "post_status": result.get("post_status", ""),
-                        "already_active": result.get("already_active", False),
-                        "contact_updated": contact_status == "success",
-                        "contact_pending": contact_status == "pending",
-                        "activation": result.get("activation"),
-                    })
-
-                    # Best-effort: try fetching the eSIM QR right now. Transatel
-                    # provisioning is async, so this often isn't ready yet —
-                    # that's fine, it's a no-op ("not_ready") and the scheduled
-                    # `python manage.py send_esim_qr` run picks it up shortly
-                    # after. This is purely an optimisation so the QR can show
-                    # up immediately when Transatel happens to be fast; never
-                    # let it fail the order.
-                    if sim.is_esim:
-                        try:
-                            deliver_qr(service, sim)
-                        except Exception:
-                            logger.warning(
-                                "Inline eSIM QR fetch failed for %s; "
-                                "will retry via send_esim_qr.", sim.iccid,
-                                exc_info=True,
-                            )
-                    else:
-                        # pSIM: ICCID/IMSI/MSISDN are already on the row, so
-                        # this can be sent right away — no async profile to
-                        # wait on. Best-effort, same as the eSIM QR above:
-                        # never let it fail the order; `send_psim_details`
-                        # picks up anything missed (e.g. no billing_email
-                        # yet) on its next scheduled run.
-                        try:
-                            deliver_details(sim)
-                        except Exception:
-                            logger.warning(
-                                "Inline pSIM details email failed for %s; "
-                                "will retry via send_psim_details.", sim.iccid,
-                                exc_info=True,
-                            )
-                except TransatelError as exc:
-                    logger.error("Activation failed for %s: %s", serial, exc)
-                    # Activation failed — don't strand the SIM in RESERVED.
-                    # Return it to sellable stock so a retry (or another order)
-                    # can use it, and so failed attempts don't leak inventory.
-                    reservations.return_to_stock([sim])
-                    errors.append(f"{sim.iccid}: {exc}")
-
-        if not assigned:
-            order.status = Order.STATUS_FAILED
-            order.assigned = assigned
-            order.errors = errors
-            order.save(update_fields=["status", "assigned", "errors", "updated_at"])
+        if not result.assigned:
             return Response(
                 {"success": False,
-                 "message": errors[0] if errors else "No SIMs could be assigned.",
-                 "errors": errors},
+                 "message": result.errors[0] if result.errors else "No SIMs could be assigned.",
+                 "errors": result.errors},
                 status=status.HTTP_409_CONFLICT,
             )
 
-        order.status = Order.STATUS_PARTIAL if errors else Order.STATUS_COMPLETED
-        order.assigned = assigned
-        order.errors = errors
-        order.save(update_fields=["status", "assigned", "errors", "updated_at"])
-
         return Response({
             "success": True,
-            "order_reference": order_reference,
-            "assigned": assigned,
-            "errors": errors,  # partial failures, if any
+            "order_reference": result.order_reference,
+            "assigned": result.assigned,
+            "errors": result.errors,  # partial failures, if any
         })
 
 
