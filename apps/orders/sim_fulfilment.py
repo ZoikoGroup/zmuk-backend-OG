@@ -253,6 +253,12 @@ def fulfil_payment(payment_pk: int) -> str:
     else:
         logger.warning("SIM fulfilment for %s ended as %s: %s", payment.order_ref, outcome, detail)
         _alert(payment)
+
+    # Activated SIMs → Lines on the buyer's account (off unless
+    # MAIN_CHECKOUT_LINE_SYNC_ENABLED; never raises, never changes the order).
+    from .line_sync import after_fulfilment
+
+    after_fulfilment(payment.pk)
     return outcome
 
 

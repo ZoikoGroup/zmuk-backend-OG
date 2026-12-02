@@ -95,6 +95,8 @@ INSTALLED_APPS = [
     "apps.offers",
     "apps.payment_methods",
     "apps.sim_change",
+    "apps.line_ledger",
+    "apps.plan_change",
 
     # Third-party apps
     "django_ckeditor_5",
@@ -288,6 +290,9 @@ REST_FRAMEWORK = {
         "sim_change_report": "10/hour",
         "sim_change_esim_access": "5/hour",
         "sim_change_report_link": "20/hour",
+        # Change or upgrade plan (apps.plan_change).
+        "plan_change_quote": "30/hour",
+        "plan_change_create": "10/hour",
     },
 }
 
@@ -475,6 +480,11 @@ ADD_LINE_CLAIM_AUTO_APPROVE = os.getenv("ADD_LINE_CLAIM_AUTO_APPROVE", "True") =
 # In-flight transfers with no update for this long are reported for support.
 PORT_STALE_HOURS = int(os.getenv("PORT_STALE_HOURS", "48"))
 
+# One change per line (Change plan V1.1 B2): a PAC/STAC is refused, and a
+# waiting one is held (with an Ops alert), while a SIM type change or plan
+# change holds the line's lock. Set False only to roll back this check.
+LINE_LOCK_ENFORCE_ON_PORTS = os.getenv("LINE_LOCK_ENFORCE_ON_PORTS", "True") == "True"
+
 # Master switch for add-line calls that change things on Transatel (SIM
 # activation, PAC/STAC submission). OFF by default: staging must never activate
 # real SIMs or move real numbers. Turn on only with written release approval.
@@ -627,6 +637,43 @@ SIM_CHANGE_ENCRYPTION_KEY = os.getenv("SIM_CHANGE_ENCRYPTION_KEY", "")
 # recorded, so a risk check covering earlier dates reports "history
 # unavailable" instead of treating the account as clean (clarification B3).
 ACCOUNT_SECURITY_EVENTS_SINCE = os.getenv("ACCOUNT_SECURITY_EVENTS_SINCE", "2026-11-26")
+
+# =============================================================================
+# CHANGE OR UPGRADE PLAN (apps.plan_change) — CTO decision v1.0 + Addendum V1.1
+# =============================================================================
+
+# Customer-facing switch. While off, only staff with the "dry run" permission
+# can use the journey, and their records are dry runs (no real effect).
+PLAN_CHANGE_ENABLED = os.getenv("PLAN_CHANGE_ENABLED", "False") == "True"
+
+# Automated supplier (Transatel) writes for plan changes. Not inherited from
+# ADD_LINE_SUPPLIER_WRITES_ENABLED (C5). No automated executor exists yet.
+PLAN_CHANGE_SUPPLIER_WRITES_ENABLED = os.getenv("PLAN_CHANGE_SUPPLIER_WRITES_ENABLED", "False") == "True"
+
+# An expressly approved, supervised manual Auriga pilot (A7). While off,
+# Operations can't record a network confirmation for a real (non dry-run) change.
+PLAN_CHANGE_MANUAL_PILOT_ENABLED = os.getenv("PLAN_CHANGE_MANUAL_PILOT_ENABLED", "False") == "True"
+
+# How long a plan-change quote stays valid (C2).
+PLAN_CHANGE_QUOTE_MINUTES = int(os.getenv("PLAN_CHANGE_QUOTE_MINUTES", "30"))
+
+# The customer can cancel until this many hours before the start of the
+# effective date (UK). At that point supplier work starts: the real cut-off (C3).
+PLAN_CHANGE_CANCEL_CUTOFF_HOURS = int(os.getenv("PLAN_CHANGE_CANCEL_CUTOFF_HOURS", "24"))
+
+# Website checkout → Line (Change plan Addendum V1.1 §01). Off by default.
+# When on, a logged-in buyer's activated website SIMs become Lines on their
+# account; guests' orders never do. Only payments made at or after
+# MAIN_CHECKOUT_LINE_SYNC_SINCE (ISO date/time, required) are synced, so
+# historical orders are never linked automatically (§02). For a canary,
+# MAIN_CHECKOUT_LINE_SYNC_USER_IDS limits it to those account IDs (comma list).
+MAIN_CHECKOUT_LINE_SYNC_ENABLED = os.getenv("MAIN_CHECKOUT_LINE_SYNC_ENABLED", "False") == "True"
+MAIN_CHECKOUT_LINE_SYNC_SINCE = os.getenv("MAIN_CHECKOUT_LINE_SYNC_SINCE", "")
+MAIN_CHECKOUT_LINE_SYNC_USER_IDS = os.getenv("MAIN_CHECKOUT_LINE_SYNC_USER_IDS", "")
+
+# Version of the Legal-approved consent wording (apps/plan_change/services/content.py).
+# Empty until Legal approves it: live quotes then can't be confirmed online.
+PLAN_CHANGE_CONSENT_VERSION = os.getenv("PLAN_CHANGE_CONSENT_VERSION", "")
 
 # =============================================================================
 # EMAIL / SMTP

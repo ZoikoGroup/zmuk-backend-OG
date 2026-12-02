@@ -132,6 +132,11 @@ class PortRequestSerializer(serializers.ModelSerializer):
         )
 
     def get_message(self, port):
+        if port.status == PortRequest.Status.AWAITING_ACTIVATION and isinstance(port.last_error, dict) \
+                and port.last_error.get("code") == "LINE_OPERATION_IN_PROGRESS":
+            # Held by the one-change-per-line rule; only the reason code is used.
+            return ("We'll send your transfer request as soon as the other change on this number has "
+                    "finished. Our team has been told and will make sure it goes ahead.")
         return _PORT_MESSAGES[port.status]
 
     def get_can_resubmit(self, port):
@@ -176,6 +181,36 @@ class LineSerializer(serializers.ModelSerializer):
         # Prefetched newest-first by the view.
         ports = list(line.port_requests.all())
         return PortRequestSerializer(ports[0]).data if ports else None
+
+    def to_representation(self, line):
+        data = super().to_representation(line)
+        # Change or upgrade plan, Screen 1 (frontend request §2): nickname,
+        # verified price / contract / renewal, pending change and whether the
+        # plan can be changed. Imported here: plan_change depends on add_line.
+        from apps.plan_change.services.line_summary import summary
+
+        request = self.context.get("request")
+        data.update(summary(line, getattr(request, "user", None)))
+        return data
+
+
+class NicknameSerializer(serializers.Serializer):
+    """C8: account-scoped, sanitised, short. Empty clears it."""
+
+    nickname = serializers.CharField(max_length=60, allow_blank=True, trim_whitespace=True)
+
+    ALLOWED = r"[\w '’.,&()!+#-]+"  # letters/digits in any language, spaces, simple punctuation
+
+    def validate_nickname(self, value):
+        import re
+        import unicodedata
+
+        value = " ".join(unicodedata.normalize("NFKC", value).split())  # one line, single spaces
+        if len(value) > Line._meta.get_field("nickname").max_length:
+            raise serializers.ValidationError("Use 30 characters or fewer.")
+        if value and (not re.fullmatch(self.ALLOWED, value) or not any(ch.isalnum() for ch in value)):
+            raise serializers.ValidationError("Use letters, numbers, spaces and simple punctuation only.")
+        return value
 
 
 class ClaimRequestSerializer(serializers.Serializer):

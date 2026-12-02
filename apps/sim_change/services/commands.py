@@ -24,11 +24,20 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from ..models import ProviderCommand, SimTypeChangeCase, SimTypeChangeEvent, StatusSource
-from . import crypto
+from ..models import LineOperationLock, ProviderCommand, SimTypeChangeCase, SimTypeChangeEvent, StatusSource
+from . import crypto, line_lock
 from .transitions import TransitionError, transition, verifier_of
 
 S = SimTypeChangeCase.Status
+
+
+def _require_line_lock(case: SimTypeChangeCase):
+    """Execution path (Change plan V1.1 B2): the case must still hold the
+    line's lock and no number transfer may have started on the line."""
+    try:
+        line_lock.verify_held(case.line, LineOperationLock.Operation.SIM_TYPE_CHANGE, str(case.uuid))
+    except line_lock.LineBusy as exc:
+        raise TransitionError(exc.code, exc.message, 409) from exc
 
 
 def _require_staff(user, what):
@@ -71,6 +80,7 @@ def authorise_swap(case: SimTypeChangeCase, *, authoriser, reason: str = "",
             raise TransitionError(
                 "SEPARATION_OF_DUTIES", "The person who verified the customer can't authorise the swap.", 403,
             )
+        _require_line_lock(case)
         attempt = case.commands.count() + 1
         command = ProviderCommand.objects.create(
             tenant=case.tenant, case=case, channel=channel,
@@ -107,6 +117,10 @@ def record_manual_execution(command: ProviderCommand, *, executor, target_iccid:
         # The swap must have targeted the SIM we reserved, nothing else.
         if case.new_sim_id is None or crypto.fingerprint(target_iccid) != crypto.fingerprint(case.new_sim.iccid):
             raise TransitionError("WRONG_TARGET_SIM", "That ICCID isn't the replacement SIM reserved for this case.", 422)
+        # No lock re-check here: the Auriga swap has already been carried out,
+        # and refusing to record it would hide a real supplier change. The
+        # last check before the swap is `authorise_swap`; nothing else can
+        # take the line while this case holds its lock.
 
         now = timezone.now()
         command.status = ProviderCommand.Status.SENT

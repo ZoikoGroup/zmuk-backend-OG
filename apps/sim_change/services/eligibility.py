@@ -56,8 +56,8 @@ MESSAGES = {
     "PLAN_NOT_ELIGIBLE": "Your plan doesn't support changing SIM type yet.",
     "LEGACY_LINE_REVIEW": "This number needs an extra check before its SIM type can be changed. Please contact support.",
     "OPEN_REQUEST": "You already have a SIM type change in progress for this number.",
-    "LINE_OPERATION_IN_PROGRESS": "Another change is already in progress on this number.",
-    "PORT_IN_PROGRESS": "A number transfer is in progress on this number.",
+    "LINE_OPERATION_IN_PROGRESS": f"Another change is already in progress on this number. {line_lock.SUPPORT_ROUTE}",
+    "PORT_IN_PROGRESS": line_lock.PORT_IN_PROGRESS_MESSAGE,
     "ACCOUNT_UNDER_REVIEW": "We've paused changes to protect your account. Please contact our security support team.",
 }
 

@@ -133,7 +133,10 @@ class LinesListTests(TestCase):
         self.assertEqual(len(body["lines"]), 1)
         item = body["lines"][0]
         self.assertEqual(item["msisdn"], "447700900001")
-        self.assertEqual(item["plan"], {"id": self.plan.pk, "name": "Max 30GB", "data_allowance": "30GB"})
+        # Original keys unchanged; plan change (Screen 1) adds verified-only fields, null here.
+        self.assertEqual({k: item["plan"][k] for k in ("id", "name", "data_allowance")},
+                         {"id": self.plan.pk, "name": "Max 30GB", "data_allowance": "30GB"})
+        self.assertEqual([item["plan"][k] for k in ("price", "minutes", "texts", "plan_version")], [None] * 4)
         self.assertEqual(item["sim"], {"type": "esim", "iccid_last4": "1234"})
         self.assertEqual(item["port_request"]["status"], "PENDING")  # newest
         self.assertNotIn("secret", str(body))

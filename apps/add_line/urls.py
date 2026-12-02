@@ -11,6 +11,7 @@ urlpatterns = [
     path("claims/", views.ClaimsView.as_view(), name="claims"),
     path("pac/check/", views.PacCheckView.as_view(), name="pac-check"),
     path("<uuid:line_id>/port/", views.LinePortView.as_view(), name="line-port"),
+    path("<uuid:line_id>/nickname/", views.LineNicknameView.as_view(), name="line-nickname"),
     path("webhooks/transatel/", webhooks.transatel_webhook, name="transatel-webhook"),
     path("eligibility/", views.EligibilityView.as_view(), name="eligibility"),
     path("quote/", views.QuoteView.as_view(), name="quote"),

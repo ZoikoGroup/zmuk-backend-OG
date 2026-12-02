@@ -8,13 +8,16 @@ from unittest import mock
 
 from cryptography.fernet import Fernet
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.add_line.models import AddLineOrder, Line, PortRequest, SupplierEvent
+from apps.add_line.models import AddLineOrder, Line, LineEvent, PortRequest, SupplierEvent
+from apps.add_line.serializers import PortRequestSerializer
 from apps.add_line.services import pac, porting
+from apps.sim_change.models import LineOperationLock
 from apps.add_line.services.fulfilment import fulfil
 from apps.plans.models import Plan
 from apps.sims.models import Sim
@@ -182,6 +185,94 @@ class CreateAndSubmitTests(PortingTestCase):
             fulfil(order)
         port.refresh_from_db()
         self.assertEqual(port.status, S.PENDING)
+
+
+class LineLockTests(PortingTestCase):
+    """One change per line across transfers, SIM type and plan changes (Change plan V1.1 B2)."""
+
+    def lock(self, line, operation=LineOperationLock.Operation.SIM_TYPE_CHANGE, reference="case-1"):
+        return LineOperationLock.objects.create(line=line, operation=operation, reference=reference)
+
+    def test_new_transfer_refused_while_line_is_locked(self):
+        line = self.make_line()
+        self.lock(line, LineOperationLock.Operation.PLAN_CHANGE, "CH-1")
+        with self.assertRaises(porting.PortError) as ctx:
+            self.request(line)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("LINE_OPERATION_IN_PROGRESS", 409))
+        self.assertIn("plan change", ctx.exception.message)
+        self.assertIn("contact our support team", ctx.exception.message)
+        self.assertFalse(PortRequest.objects.exists())
+
+    def test_api_returns_reason(self):
+        line = self.make_line()
+        self.lock(line)
+        client = APIClient()
+        client.force_authenticate(self.user)
+        response = client.post(f"/api/v1/lines/{line.uuid}/port/",
+                               {"code_type": "PAC", "code": "ABC123456", "msisdn": "07700900123"}, format="json")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "LINE_OPERATION_IN_PROGRESS")
+        self.assertIn("SIM type change", response.json()["message"])
+
+    def test_transfer_allowed_once_lock_released(self):
+        line = self.make_line()
+        lock = self.lock(line)
+        lock.released_at = timezone.now()
+        lock.save()
+        port, service = self.request(line)
+        self.assertEqual(port.status, S.PENDING)
+        service.request_uk_port_in.assert_called_once()
+
+    @override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False)
+    def test_rollback_switch_restores_old_behaviour(self):
+        line = self.make_line()
+        self.lock(line)
+        port, _ = self.request(line)
+        self.assertEqual(port.status, S.PENDING)
+
+    def test_waiting_transfer_is_held_visibly_not_sent(self):
+        # A transfer waiting for activation, then (by any route) a lock on the line.
+        line = self.make_line(status=Line.Status.PENDING_ACTIVATION)
+        port, _ = self.request(line)
+        Line.objects.filter(pk=line.pk).update(status=Line.Status.ACTIVE)
+        self.lock(line)
+
+        service = port_service()
+        with mock.patch("apps.add_line.services.porting.get_service", return_value=service), \
+                self.captureOnCommitCallbacks(execute=True):
+            porting.submit(port)
+        service.request_uk_port_in.assert_not_called()
+        port.refresh_from_db()
+        self.assertEqual(port.status, S.AWAITING_ACTIVATION)  # kept, never dropped
+        self.assertTrue(porting.held_for_line_operation(port))
+        self.assertTrue(LineEvent.objects.filter(kind="port_held_line_busy", port_request=port).exists())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("number transfer held", mail.outbox[0].subject)
+        self.assertIn("other change on this number", PortRequestSerializer(port).data["message"])
+
+        # Reconcile runs again while still locked: no second alert.
+        with mock.patch("apps.add_line.services.porting.get_service", return_value=service), \
+                self.captureOnCommitCallbacks(execute=True):
+            call_command("reconcile_port_requests", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 1)
+        service.request_uk_port_in.assert_not_called()
+
+        # Once the other change finishes, reconcile sends it.
+        LineOperationLock.objects.filter(line=line).update(released_at=timezone.now())
+        with mock.patch("apps.add_line.services.porting.get_service", return_value=service):
+            call_command("reconcile_port_requests", stdout=StringIO())
+        port.refresh_from_db()
+        self.assertEqual(port.status, S.PENDING)
+        self.assertIsNone(port.last_error)
+        service.request_uk_port_in.assert_called_once()
+
+    def test_in_flight_transfer_is_untouched_by_a_lock(self):
+        line = self.make_line()
+        port, _ = self.request(line)  # already sent: PENDING
+        self.lock(line)
+        self.assertTrue(porting.apply_status(port, "VALIDATED"))
+        port.refresh_from_db()
+        self.assertEqual(port.status, S.VALIDATED)
 
 
 class StatusTests(PortingTestCase):

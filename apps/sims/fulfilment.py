@@ -164,6 +164,8 @@ def place_sim_order(data: dict, payload=None) -> SimOrderResult:
                     "contact_updated": contact_status == "success",
                     "contact_pending": contact_status == "pending",
                     "activation": result.get("activation"),
+                    # Which cart line this SIM was bought on (checkout line sync).
+                    "cart_key": cart_key,
                 })
 
                 # Best-effort: try fetching the eSIM QR right now. Transatel

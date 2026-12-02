@@ -12,6 +12,12 @@
 * A PAC/STAC lives 30 days (Ofcom). `code_expires_at` is set from when we
   received the code, and `submit` re-checks it every time, so an expired
   code is never sent to Transatel, however long it was held.
+* One change per line (Change plan V1.1 B2). A new transfer is refused while
+  a SIM type change or plan change holds the line's lock, and `submit`
+  re-checks it before sending. A waiting transfer that meets a lock is held,
+  never dropped or silently postponed: the reason is recorded, the customer
+  is told, Operations are alerted once, and reconcile sends it when the line
+  is free. Rollback: LINE_LOCK_ENFORCE_ON_PORTS=False.
 """
 
 import logging
@@ -42,6 +48,14 @@ _RETRYABLE_HTTP = {401, 408, 409, 423, 429}
 # received it, so the code is treated as expired from received date + 30.
 CODE_LIFE_DAYS = 30
 CODE_EXPIRED_DETAIL = "switch code expired before submission"
+LINE_BUSY_CODE = "LINE_OPERATION_IN_PROGRESS"
+
+
+def _line_lock():
+    # Imported lazily: the shared lock lives in apps.sim_change, which itself
+    # imports add_line models.
+    from apps.sim_change.services import line_lock
+    return line_lock
 
 
 def code_expiry_date(received_at=None):
@@ -98,6 +112,12 @@ def create_request(user, line: Line, *, code_type, code, msisdn, wished_date=Non
 
     try:
         with transaction.atomic():
+            # Validation path: lock the line row and refuse while another
+            # change holds it (serialises with line_lock.acquire).
+            held = _line_lock().blocking_lock(line)
+            if held is not None:
+                busy = _line_lock().busy_from_lock(held)
+                raise PortError(busy.code, busy.message, 409)
             port = PortRequest.objects.create(
                 line=line, order=order, code_type=code_type, encrypted_code=encrypted,
                 portability_msisdn=msisdn, wished_date=wished_date, code_expires_at=expires,
@@ -125,6 +145,11 @@ def submit(port: PortRequest) -> PortRequest:
             # Re-checked on every attempt (held work included): never send a
             # code past its 30-day life. The customer can send a new one.
             _set_status(port, S.ERROR, error={"detail": CODE_EXPIRED_DETAIL})
+            return port
+        # Execution path: never send while another change holds the line.
+        held = _line_lock().blocking_lock(line)
+        if held is not None:
+            _hold_for_line_operation(port, held)
             return port
         if not settings.ADD_LINE_SUPPLIER_WRITES_ENABLED:
             # Code stays encrypted and waiting; reconcile_port_requests sends it later.
@@ -163,6 +188,40 @@ def submit(port: PortRequest) -> PortRequest:
         supplier_status = str(data.get("transactionStatus") or S.PENDING).upper()
         _set_status(port, supplier_status if supplier_status in S.values else S.PENDING, source="submit")
     return port
+
+
+def held_for_line_operation(port: PortRequest) -> bool:
+    """True while a waiting transfer is held because the line is busy."""
+    return (port.status == S.AWAITING_ACTIVATION
+            and isinstance(port.last_error, dict) and port.last_error.get("code") == LINE_BUSY_CODE)
+
+
+def _hold_for_line_operation(port: PortRequest, lock) -> None:
+    """Keep the transfer waiting, visibly: record why and alert Ops once."""
+    if held_for_line_operation(port) and port.last_error.get("lock_reference") == lock.reference:
+        return  # already recorded and alerted for this lock
+    port.last_error = {
+        "code": LINE_BUSY_CODE,
+        "detail": f"held: {lock.operation} in progress on the line",
+        "operation": lock.operation,
+        "lock_reference": lock.reference,
+    }
+    port.save(update_fields=["last_error", "updated_at"])
+    audit.record("port_held_line_busy", line=port.line, port_request=port, after=port.status,
+                 operation=lock.operation)
+    logger.warning("Port-in held for line %s: %s in progress", port.line.uuid, lock.operation)
+    transaction.on_commit(lambda: _alert_held(port, lock.operation))
+
+
+def _alert_held(port: PortRequest, operation: str) -> None:
+    from core.notify import notify_team_of_held_transfer
+
+    notify_team_of_held_transfer(
+        line_ref=str(port.line.uuid),
+        customer_email=port.line.owner.email,
+        code_type=port.code_type,
+        operation=operation,
+    )
 
 
 def submit_waiting(line: Line):

@@ -114,3 +114,33 @@ def notify_team_of_sim_problem(order_ref, customer_email, status_label, detail, 
     except Exception:
         logger.exception("Could not send SIM problem alert for %s", order_ref)
         return False
+
+
+def notify_team_of_held_transfer(line_ref, customer_email, code_type, operation):
+    """Email the team that a waiting PAC/STAC is held because another change
+    holds the line (one change per line). Never raises."""
+    try:
+        lines = [
+            f"A customer's {_clean(code_type)} number transfer is ready to send, but it is being held because "
+            f"another change ({_clean(operation)}) is in progress on the same line.",
+            "",
+            f"Line: {_clean(line_ref)}",
+            f"Customer email: {_clean(customer_email)}",
+            "",
+            "The transfer will be sent automatically once the other change has finished. "
+            "Check that change is moving, because a PAC/STAC expires 30 days after the customer received it.",
+            "",
+            "Find it in Django admin: Add line > Port requests > search the line.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ]
+        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "noreply@zoikomobile.co.uk"
+        EmailMessage(
+            subject=f"ACTION NEEDED: number transfer held on line {_clean(line_ref)}",
+            body="\n".join(lines),
+            from_email=from_email,
+            to=purchase_recipients(),
+        ).send(fail_silently=False)
+        return True
+    except Exception:
+        logger.exception("Could not send held-transfer alert for line %s", line_ref)
+        return False

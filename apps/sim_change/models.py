@@ -615,12 +615,16 @@ class IdempotencyRecord(models.Model):
 class LineOperationLock(models.Model):
     """At most one line-changing operation per line at a time.
 
-    Held while a SIM type change (and later a Task 04 replacement / suspension)
-    is open; released when it ends. Acquire through `services.line_lock`.
+    Held while a SIM type change, a plan change (and later a Task 04
+    replacement / suspension) is open; released when it ends. Acquire through
+    `services.line_lock`. Number transfers (PAC/STAC) don't hold this lock:
+    an open `PortRequest` counts as the line being busy, and the transfer code
+    refuses to start or send while a lock is held (Plan change V1.1 B2).
     """
 
     class Operation(models.TextChoices):
         SIM_TYPE_CHANGE = "sim_type_change", "SIM type change"
+        PLAN_CHANGE = "plan_change", "Plan change"
         SIM_REPLACEMENT = "sim_replacement", "SIM replacement (Task 04)"
         SUSPENSION = "suspension", "Suspension (Task 04)"
 

@@ -48,6 +48,7 @@ class Line(models.Model):
     class Source(models.TextChoices):
         ADD_LINE = "add_line", "Added from account"
         LEGACY_CLAIM = "legacy_claim", "Claimed existing SIM"
+        MAIN_CHECKOUT = "main_checkout", "Bought on the website (checkout)"
 
     # Statuses that still occupy a slot against MAX_CONSUMER_LINES.
     CAPACITY_STATUSES = (Status.PENDING_ACTIVATION, Status.ACTIVE, Status.SUSPENDED)
@@ -68,6 +69,10 @@ class Line(models.Model):
         max_length=24, choices=Status.choices, default=Status.PENDING_ACTIVATION, db_index=True
     )
     source = models.CharField(max_length=16, choices=Source.choices, default=Source.ADD_LINE)
+    # For website-checkout lines: the checkout payment's order reference (CHK-…).
+    source_reference = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # The customer's own label, e.g. "Sam's phone" (set via PATCH lines/<id>/nickname/).
+    nickname = models.CharField(max_length=30, blank=True, default="")
 
     current_msisdn = models.CharField(max_length=24, blank=True, default="", db_index=True)
     original_msisdn = models.CharField(max_length=24, blank=True, default="")
@@ -87,6 +92,13 @@ class Line(models.Model):
                 fields=["sim"],
                 condition=Q(status__in=["pending_activation", "active", "suspended"]),
                 name="add_line_one_live_line_per_sim",
+            ),
+            # A website-checkout subscription becomes a line once, ever: a
+            # retry or a repeated event can never create a second one, even
+            # after the first was terminated (Change plan V1.1 gate 01).
+            models.UniqueConstraint(
+                fields=["sim", "source_reference"], condition=Q(source="main_checkout"),
+                name="add_line_one_line_per_checkout_sim",
             ),
         ]
 
