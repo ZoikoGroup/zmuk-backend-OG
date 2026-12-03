@@ -9,6 +9,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from apps.add_line.models import Line, LineEvent
+from apps.line_ledger import services as ledger
 from apps.line_ledger.models import LineCommercialRecord as Record
 from apps.plan_change.models import PlanChangePolicy, PlanChangeRule
 from apps.plan_change.services.gate import uk_today
@@ -16,7 +17,8 @@ from apps.plan_change.services.line_summary import months_remaining
 from apps.plans.models import Plan
 from apps.sim_change.models import LineOperationLock
 
-LIVE = override_settings(PLAN_CHANGE_ENABLED=True)
+# Journey logic tests run without the pilot allowlist; the pilot scope has its own tests.
+LIVE = override_settings(PLAN_CHANGE_ENABLED=True, PLAN_CHANGE_PILOT_ONLY=False)
 
 
 class LinesListTests(TestCase):
@@ -41,7 +43,9 @@ class LinesListTests(TestCase):
             effective_from=self.today - timedelta(days=365),
         )
         values.update(overrides)
-        return Record.objects.create(**values)
+        record = ledger.prove_all_with(Record(**values), "INV-1")
+        record.save()
+        return record
 
     def publish_policy(self):
         policy = PlanChangePolicy.objects.create(version="v1", policy_text="p", new_contract_message="n",

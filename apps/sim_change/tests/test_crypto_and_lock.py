@@ -114,8 +114,10 @@ class LineLockTests(TestCase):
             self.assertIsNone(line_lock.blocking_lock(self.line))
             line_lock.acquire(self.line, "plan_change", "CH-1")
             self.assertEqual(line_lock.blocking_lock(self.line).reference, "CH-1")
-            with override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False):
+            with override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT="INC-42"):
                 self.assertIsNone(line_lock.blocking_lock(self.line))
+            with override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT=""):
+                self.assertEqual(line_lock.blocking_lock(self.line).reference, "CH-1")
 
     def test_release_then_reacquire(self):
         with transaction.atomic():

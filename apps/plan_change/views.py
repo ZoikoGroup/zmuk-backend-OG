@@ -60,7 +60,7 @@ class EligibleView(_CustomerView):
     def get(self, request, line_id):
         line = self.own_line(request, line_id)
         try:
-            mode = require_mode(request.user)
+            mode = require_mode(request.user, line)
         except PlanChangeError as exc:
             return _error(exc)
         assessment = eligibility.assess(line, mode, request.query_params.get("term") or None)
@@ -74,7 +74,7 @@ class QuoteView(_CustomerView):
     def post(self, request, line_id):
         line = self.own_line(request, line_id)
         try:
-            mode = require_mode(request.user)
+            mode = require_mode(request.user, line)
             built = quote.build_quote(request.user, line, mode, request.data.get("plan_id"), request.data.get("term"))
         except PlanChangeError as exc:
             return _error(exc)
@@ -86,7 +86,7 @@ class DocumentView(_CustomerView):
         line = self.own_line(request, line_id)
         found = get_object_or_404(PlanChangeQuote, reference=quote_id, line=line, owner=request.user)
         try:
-            require_mode(request.user)
+            require_mode(request.user, line)
             return changes.open_document(found, doc_type)
         except PlanChangeError as exc:
             return _error(exc)
@@ -99,7 +99,7 @@ class CreateView(_CustomerView):
     def post(self, request, line_id):
         line = self.own_line(request, line_id)
         try:
-            mode = require_mode(request.user)
+            mode = require_mode(request.user, line)
             started = idempotency.begin(
                 request.user, f"plan_change:{line.uuid}", request.headers.get("Idempotency-Key", ""), request.data)
         except (PlanChangeError, TransitionError) as exc:

@@ -223,12 +223,20 @@ class LineLockTests(PortingTestCase):
         self.assertEqual(port.status, S.PENDING)
         service.request_uk_port_in.assert_called_once()
 
-    @override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False)
+    @override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT="INC-42")
     def test_rollback_switch_restores_old_behaviour(self):
         line = self.make_line()
         self.lock(line)
         port, _ = self.request(line)
         self.assertEqual(port.status, S.PENDING)
+
+    @override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT="")
+    def test_bypass_without_incident_reference_is_ignored(self):
+        line = self.make_line()
+        self.lock(line)
+        with self.assertRaises(porting.PortError) as ctx:
+            self.request(line)
+        self.assertEqual(ctx.exception.code, "LINE_OPERATION_IN_PROGRESS")
 
     def test_waiting_transfer_is_held_visibly_not_sent(self):
         # A transfer waiting for activation, then (by any route) a lock on the line.
@@ -248,6 +256,7 @@ class LineLockTests(PortingTestCase):
         self.assertTrue(LineEvent.objects.filter(kind="port_held_line_busy", port_request=port).exists())
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn("number transfer held", mail.outbox[0].subject)
+        self.assertNotIn(self.user.email, mail.outbox[0].body)  # V1.2 §05: no customer details in alerts
         self.assertIn("other change on this number", PortRequestSerializer(port).data["message"])
 
         # Reconcile runs again while still locked: no second alert.

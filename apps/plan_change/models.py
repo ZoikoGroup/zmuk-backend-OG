@@ -251,6 +251,10 @@ class PlanChangeRequest(models.Model):
         max_length=255, blank=True, help_text="Billing / ledger record proving the new price is posted.")
     ops_note = models.TextField(blank=True)
 
+    # Consecutive scheduler errors on this change; at the limit it goes to
+    # MANUAL_REVIEW (the exception queue) instead of being retried forever.
+    scheduler_failures = models.PositiveSmallIntegerField(default=0)
+
     dry_run = models.BooleanField(default=False, db_index=True)
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)

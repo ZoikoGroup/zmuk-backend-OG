@@ -87,9 +87,13 @@ class CheckoutPayment(models.Model):
     class Meta:
         ordering = ["-created_at"]
 
+    @staticmethod
+    def new_order_ref() -> str:
+        return "CHK-" + uuid.uuid4().hex[:10].upper()
+
     def save(self, *args, **kwargs):
         if not self.order_ref:
-            self.order_ref = "CHK-" + uuid.uuid4().hex[:10].upper()
+            self.order_ref = self.new_order_ref()
         super().save(*args, **kwargs)
 
     def __str__(self):

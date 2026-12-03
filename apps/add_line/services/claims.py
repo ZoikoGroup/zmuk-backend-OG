@@ -12,6 +12,12 @@ at least two identifiers; the claim is auto-approved only when:
 Everything else goes to the support queue (`LineClaim` SUBMITTED). The
 customer gets the same answer whether or not anything matched, so the
 endpoint can't be used to probe which SIMs or numbers exist.
+
+Five-line limit (addendum 03, 3 Dec 2026): a claim is only approved if the
+account has room. A SIM this account bought on the website keeps the slot its
+order already holds; otherwise a free slot is needed. At the limit a claim
+waits for assisted review (an approved exception, `LineCapOverride`) — it is
+never auto-approved, and no existing service is removed.
 """
 
 import logging
@@ -26,7 +32,8 @@ from apps.sims.models import Order as SimOrder
 from apps.sims.models import Sim
 
 from ..models import Line, LineClaim
-from . import audit
+from . import audit, capacity
+from .eligibility import LINE_LIMIT_REACHED
 from .pac import PacError, normalise_msisdn
 
 logger = logging.getLogger("apps.add_line")
@@ -97,7 +104,16 @@ def submit_claim(user, *, iccid="", msisdn="", order_reference="") -> LineClaim:
     audit.record("claim_submitted", actor=user, after=claim.status, claim_id=claim.pk)
 
     if _auto_approvable(user, claim, sim, order):
-        approve(claim, reviewer=None, note="auto: ICCID + order reference + verified account email")
+        try:
+            approve(claim, reviewer=None, note="auto: ICCID + order reference + verified account email")
+        except ClaimError as exc:
+            if exc.code != LINE_LIMIT_REACHED:
+                raise
+            # At the limit: leave it for assisted review. The customer sees the
+            # same "submitted" answer as any other claim.
+            claim.evidence = {**claim.evidence, "at_line_limit": True}
+            claim.save(update_fields=["evidence"])
+            audit.record("claim_held_line_limit", actor=user, after=claim.status, claim_id=claim.pk)
         claim.refresh_from_db()
     return claim
 
@@ -130,12 +146,23 @@ def approve(claim: LineClaim, *, reviewer, note="") -> Line:
             raise ClaimError("NO_SIM", "Set the matched SIM before approving.")
         if Line.objects.filter(sim=sim, status__in=Line.CAPACITY_STATUSES).exists():
             raise ClaimError("SIM_ALREADY_LINKED", "This SIM is already on a live line.")
+        try:
+            order_slot = capacity.slot_for_new_line(claim.owner, checkout_reference=sim.order_reference or "")
+        except capacity.CapacityExceeded as exc:
+            raise ClaimError(
+                LINE_LIMIT_REACHED,
+                f"This account already has {exc.usage.used} of {exc.usage.limit} lines. Approve only after an "
+                "exception is agreed (Add line > Line cap overrides); no existing line is removed.",
+                409,
+            )
 
         line = Line.objects.create(
             owner=claim.owner, sim=sim, plan=_plan_for(claim.matched_order),
             status=_line_status_for(sim), source=Line.Source.LEGACY_CLAIM,
             current_msisdn=sim.msisdn or "", activated_at=sim.activated_at or sim.first_activation_date,
         )
+        if order_slot is not None:
+            capacity.consume_hold(order_slot, line)  # the order's paid slot now belongs to this line
         claim.status = LineClaim.Status.APPROVED
         claim.resulting_line = line
         claim.reviewed_by = reviewer

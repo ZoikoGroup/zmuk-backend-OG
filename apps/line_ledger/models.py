@@ -17,6 +17,15 @@ supplier and service state (V1.1 §01, "Data integrity"):
       (Add a New Number / Switch & Save), carrying the order reference and
       quote hash as evidence. Only the facts that order proves are filled.
 * At most one VERIFIED record per line at a time.
+
+Per-attribute verification (CTO Addendum V1.2, decision 5.2). The record's
+state says which version is in use; whether each PART of it can be trusted
+is tracked separately in `attribute_evidence`, one entry per part (see
+PARTS): {"status": verified | unverified, "source": EvidenceSource,
+"reference": "...", "values": {field: value-as-text}}. A part with no entry
+is UNKNOWN. `values` pins the evidence to the exact values it proves, so
+editing a value without new evidence makes that part unverified. Only
+verified parts are used for quotes or shown to customers.
 """
 
 import uuid
@@ -32,6 +41,59 @@ class ImmutableRecord(Exception):
     """A submitted, verified, rejected or superseded record was changed."""
 
 
+# The parts of a record that are verified separately, and their fields.
+# The first field(s) listed under REQUIRED_VALUES must be present for the
+# part to be verified at all.
+PARTS = {
+    "price": ("plan_id", "plan_sku", "recurring_price", "list_price"),
+    "discount": ("discount_kind", "discount_scope", "discount_amount", "discount_reference", "discount_ends_on"),
+    "vat": ("vat_rate_percent", "prices_include_vat"),
+    "term": ("term", "billing_period"),
+    "contract_dates": ("contract_start", "contract_end"),
+    "renewal_date": ("next_renewal_date",),
+    "start_date": ("effective_from",),
+}
+REQUIRED_VALUES = {
+    "price": ("recurring_price",),
+    "discount": ("discount_kind",),
+    "vat": ("vat_rate_percent", "prices_include_vat"),
+    "term": ("term", "billing_period"),
+    "contract_dates": ("contract_start", "contract_end"),
+    "renewal_date": ("next_renewal_date",),
+    "start_date": ("effective_from",),
+}
+PART_LABELS = {
+    "price": "Price", "discount": "Discount", "vat": "VAT", "term": "Term and billing period",
+    "contract_dates": "Contract dates", "renewal_date": "Next renewal date", "start_date": "Start date",
+}
+
+
+class EvidenceSource(models.TextChoices):
+    """Where the proof for one part of a record comes from."""
+
+    PAID_ORDER = "paid_order", "Paid order priced by this backend"
+    PLAN_DATA = "plan_data", "Approved plan / discount programme data"
+    VAT_POLICY = "vat_policy", "Company VAT policy (UK consumer prices include VAT)"
+    CONTRACT_RECORD = "contract_record", "Contract record"
+    SUPPLIER_READBACK = "supplier_readback", "Transatel read-back (line confirmed live)"
+    FINANCE_ENTRY = "finance_entry", "Finance entry (four-eyes)"
+    PLAN_CHANGE = "plan_change", "Effective plan change (network + Finance billing approval)"
+
+
+# Sources an AUTOMATIC record may use to verify each part (V1.2 5.2). The
+# renewal date is never verified automatically: only a Finance entry, which
+# needs a second person, can verify it.
+AUTOMATIC_PROOF = {
+    "price": {EvidenceSource.PAID_ORDER, EvidenceSource.PLAN_CHANGE},
+    "discount": {EvidenceSource.PAID_ORDER, EvidenceSource.PLAN_DATA, EvidenceSource.PLAN_CHANGE},
+    "vat": {EvidenceSource.PAID_ORDER, EvidenceSource.VAT_POLICY, EvidenceSource.PLAN_CHANGE},
+    "term": {EvidenceSource.PAID_ORDER, EvidenceSource.PLAN_CHANGE},
+    "contract_dates": {EvidenceSource.CONTRACT_RECORD, EvidenceSource.PLAN_CHANGE},
+    "renewal_date": set(),
+    "start_date": {EvidenceSource.SUPPLIER_READBACK, EvidenceSource.PLAN_CHANGE},
+}
+
+
 class LineCommercialRecord(models.Model):
     class State(models.TextChoices):
         DRAFT = "draft", "Draft (being entered)"
@@ -45,6 +107,7 @@ class LineCommercialRecord(models.Model):
         MAIN_CHECKOUT = "main_checkout", "Paid website checkout order (automatic)"
         FINANCE_ENTRY = "finance_entry", "Finance entry (four-eyes)"
         PLAN_CHANGE = "plan_change", "Effective plan change (Finance billing approval)"
+        ACTIVATION = "activation", "Line confirmed live by Transatel (automatic)"
 
     class BillingPeriod(models.TextChoices):
         THIRTY_DAYS = "30_days", "Every 30 days"
@@ -63,7 +126,7 @@ class LineCommercialRecord(models.Model):
         RECURRING = "recurring", "Every payment (included in the recurring price)"
 
     # Automatic sources: one record per (line, order / change), so they are idempotent.
-    AUTOMATIC_SOURCES = (Source.ADD_LINE_ORDER, Source.MAIN_CHECKOUT, Source.PLAN_CHANGE)
+    AUTOMATIC_SOURCES = (Source.ADD_LINE_ORDER, Source.MAIN_CHECKOUT, Source.PLAN_CHANGE, Source.ACTIVATION)
 
     # The commercial facts. Frozen once the record leaves DRAFT.
     COMMERCIAL_FIELDS = (
@@ -73,6 +136,7 @@ class LineCommercialRecord(models.Model):
         "discount_kind", "discount_scope", "discount_amount", "discount_reference", "discount_ends_on",
         "vat_rate_percent", "prices_include_vat",
         "contract_start", "contract_end", "next_renewal_date", "effective_from",
+        "attribute_evidence",
     )
 
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -115,6 +179,10 @@ class LineCommercialRecord(models.Model):
         null=True, blank=True, help_text="Next verified billing / renewal date. Leave empty if not verified.")
     effective_from = models.DateField(null=True, blank=True, help_text="Date these terms started to apply.")
 
+    # Per-part proof (see the module docstring and PARTS). Frozen with the
+    # commercial fields once the record leaves DRAFT.
+    attribute_evidence = models.JSONField(default=dict, blank=True)
+
     # ── Four-eyes workflow ──
     entered_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+",
@@ -139,7 +207,7 @@ class LineCommercialRecord(models.Model):
             ),
             models.UniqueConstraint(
                 fields=["line", "source", "source_reference"],
-                condition=Q(source__in=["add_line_order", "main_checkout", "plan_change"]),
+                condition=Q(source__in=["add_line_order", "main_checkout", "plan_change", "activation"]),
                 name="line_ledger_one_record_per_order",
             ),
         ]

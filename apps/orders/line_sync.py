@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -41,7 +41,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
 from apps.add_line.models import Line, LineEvent
-from apps.add_line.services import audit
+from apps.add_line.services import audit, capacity
 from apps.plans.models import Plan
 from apps.sims.credentials import mask_identifier
 from apps.sims.models import Order as SimOrder
@@ -140,12 +140,9 @@ def _conflict(payment, sim, reason: str, result: SyncResult):
         return
     audit.record("checkout_line_conflict", **detail)
     logger.error("Checkout line conflict for %s (SIM %s): %s", payment.order_ref, mask_identifier(sim.iccid), reason)
-    from core.notify import notify_team_of_sim_problem
+    from core.notify import notify_team_of_line_conflict
 
-    transaction.on_commit(lambda: notify_team_of_sim_problem(
-        payment.order_ref, payment.email, "Line not created (conflict)", reason,
-        "Check who owns this SIM before doing anything. The SIM was not moved between accounts.",
-    ))
+    transaction.on_commit(lambda: notify_team_of_line_conflict(payment.order_ref, reason))
 
 
 def sync_payment(payment: CheckoutPayment) -> SyncResult:
@@ -201,6 +198,8 @@ def _sync_sim(payment, sim, entry, result: SyncResult):
                     status=Line.Status.PENDING_ACTIVATION, source=Line.Source.MAIN_CHECKOUT,
                     source_reference=payment.order_ref, current_msisdn=sim.msisdn or "",
                 )
+                # The new line now occupies the slot this checkout reserved.
+                capacity.consume_checkout_hold(payment.order_ref, line)
         except IntegrityError:
             result.already_linked += 1
             return
@@ -242,6 +241,9 @@ def confirm_activation(line: Line, service=None) -> bool:
         locked.save(update_fields=["status", "activated_at", "current_msisdn", "updated_at"])
         audit.record("line_activated", line=locked, before=Line.Status.PENDING_ACTIVATION, after=locked.status,
                      source="subscriber_read")
+        from apps.add_line import signals
+
+        signals.send(signals.line_activated, sender=CheckoutPayment, line=locked)
     line.refresh_from_db()
     return True
 
@@ -281,3 +283,64 @@ def payments_to_repair():
 def pending_lines():
     return Line.objects.filter(source=Line.Source.MAIN_CHECKOUT, status=Line.Status.PENDING_ACTIVATION) \
         .select_related("sim")
+
+
+OVERDUE_KIND = "checkout_line_activation_overdue"
+
+
+def _flag_overdue(line: Line, stats) -> None:
+    """Record once that a checkout line has waited too long for activation.
+
+    It stays PENDING_ACTIVATION (a paid order is not proof of an active line,
+    V1.2 §03) and appears in Line events for Operations; never marked active
+    or cancelled automatically.
+    """
+    if LineEvent.objects.filter(line=line, kind=OVERDUE_KIND).exists():
+        return
+    audit.record(OVERDUE_KIND, line=line, after=line.status, order_ref=line.source_reference)
+    logger.warning("Checkout line %s still not active after %sh", line.uuid,
+                   settings.MAIN_CHECKOUT_LINE_SYNC_OVERDUE_HOURS)
+    stats.add("overdue_flagged")
+
+
+def run_repair(service=None):
+    """One run of `manage.py sync_checkout_lines` (V1.2 §05, QA-13).
+
+    * Each payment and line is handled on its own: one failure never stops
+      the rest and is retried on the next run (all steps are idempotent).
+    * At most MAIN_CHECKOUT_LINE_SYNC_READ_LIMIT supplier reads per run.
+    * Lines still pending after MAIN_CHECKOUT_LINE_SYNC_OVERDUE_HOURS are
+      flagged once for Operations instead of being retried silently forever.
+    Returns the JobStats (counts are also logged as one summary line).
+    """
+    from core.jobs import JobStats
+
+    stats = JobStats("sync_checkout_lines")
+    for payment in payments_to_repair():
+        try:
+            result = sync_payment(payment)
+        except Exception as exc:
+            stats.failed(payment.order_ref, exc)
+            continue
+        stats.add("payments_checked")
+        stats.add("lines_created", len(result.created))
+        stats.add("conflicts", len(result.conflicts))
+
+    read_limit = settings.MAIN_CHECKOUT_LINE_SYNC_READ_LIMIT
+    overdue_before = timezone.now() - timedelta(hours=settings.MAIN_CHECKOUT_LINE_SYNC_OVERDUE_HOURS)
+    # Least recently checked first; each checked line moves to the back of the
+    # queue, so a backlog larger than the read limit is still worked through.
+    for line in pending_lines().order_by("updated_at")[:read_limit]:
+        try:
+            if confirm_activation(line, service=service):
+                stats.add("lines_activated")
+            else:
+                Line.objects.filter(pk=line.pk, status=Line.Status.PENDING_ACTIVATION) \
+                    .update(updated_at=timezone.now())
+                if line.created_at <= overdue_before:
+                    _flag_overdue(line, stats)
+        except Exception as exc:
+            stats.failed(str(line.uuid), exc)
+        stats.add("supplier_reads")
+    stats.log()
+    return stats

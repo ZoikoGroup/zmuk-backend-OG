@@ -117,6 +117,11 @@ class CapacityHold(models.Model):
     payment succeeds `expires_at` is cleared so the slot is held until
     fulfilment creates the `Line`, at which point the hold is CONSUMED (the
     line itself then counts). Failed payment, cancellation or expiry RELEASE it.
+
+    Website checkout (five-line limit addendum, 3 Dec 2026) takes one hold per
+    SIM line in the basket, all tagged with the checkout's `CHK-…` reference in
+    `checkout_reference`. Add a New Number holds leave it blank and are linked
+    from `AddLineOrder.hold` instead.
     """
 
     class Status(models.TextChoices):
@@ -134,6 +139,12 @@ class CapacityHold(models.Model):
     # Null while held means "paid, held until fulfilment" — never auto-expires.
     expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     release_reason = models.CharField(max_length=64, blank=True, default="")
+    # Website checkout order reference (CHK-…); blank for Add a New Number.
+    checkout_reference = models.CharField(max_length=24, blank=True, default="", db_index=True)
+    # The line that used this slot (set when the hold is CONSUMED).
+    consumed_by = models.ForeignKey(
+        Line, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

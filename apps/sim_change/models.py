@@ -636,6 +636,9 @@ class LineOperationLock(models.Model):
     acquired_at = models.DateTimeField(auto_now_add=True)
     released_at = models.DateTimeField(null=True, blank=True)
     release_reason = models.CharField(max_length=64, blank=True, default="")
+    # When Operations was alerted that this lock looks stuck (alerted once;
+    # a stuck lock is never released automatically). Plan change V1.2 §03.
+    stale_alerted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-acquired_at"]

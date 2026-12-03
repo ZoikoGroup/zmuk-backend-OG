@@ -182,26 +182,77 @@ def start_supplier_work(request):
         return settle(request)
 
 
-def process_due(now=None) -> dict:
-    """Run by `manage.py process_plan_changes` (cron, e.g. every 15 minutes)."""
-    now = now or timezone.now()
-    started = settled = 0
-    due = R.objects.filter(status=S.SCHEDULED, supplier_state=SUP.NOT_STARTED, cancel_cutoff_at__lte=now)
-    for request in due:
-        start_supplier_work(request)
-        started += 1
-    waiting = R.objects.filter(status__in=[S.SCHEDULED, S.SUPPLIER_PENDING, S.BILLING_PENDING],
-                               effective_date__lte=uk_today()).exclude(supplier_state=SUP.NOT_STARTED)
-    for request in waiting:
+SCHEDULER_BATCH = 200
+
+
+def _scheduler_failed(request, stats, exc) -> None:
+    """Count a scheduler error; at the limit, hand the change to Operations.
+
+    Never retried forever and never silently dropped: after
+    PLAN_CHANGE_SCHEDULER_MAX_FAILURES consecutive errors the change goes to
+    MANUAL_REVIEW (the exception queue) with the reason.
+    """
+    stats.failed(request.reference, exc)
+    limit = getattr(settings, "PLAN_CHANGE_SCHEDULER_MAX_FAILURES", 3)
+    try:
         with transaction.atomic():
-            before = request.status
-            try:
-                request = settle(_locked(request))
-            except PlanChangeError as exc:
-                logger.error("Plan change %s could not settle: %s", request.reference, exc.message)
-                continue
-            settled += request.status != before
-    return {"started": started, "settled": settled}
+            locked = _locked(request)
+            locked.scheduler_failures += 1
+            locked.save(update_fields=["scheduler_failures", "updated_at"])
+            if locked.scheduler_failures >= limit and S.MANUAL_REVIEW in ALLOWED.get(locked.status, ()):
+                transition(locked, S.MANUAL_REVIEW,
+                           reason=f"Scheduler failed {locked.scheduler_failures} times: {str(exc)[:150]}")
+                stats.add("sent_to_review")
+    except Exception:  # never let the bookkeeping stop the run
+        logger.exception("Could not record scheduler failure for %s", request.reference)
+
+
+def _scheduler_ok(request) -> None:
+    if request.scheduler_failures:
+        R.objects.filter(pk=request.pk).update(scheduler_failures=0)
+
+
+def process_due(now=None) -> dict:
+    """Run by `manage.py process_plan_changes` (cron, e.g. every 15 minutes).
+
+    Safe to run while another run, a webhook or a staff action touches the
+    same change: every step re-reads the change under a row lock and checks
+    its state first, and the supplier work item has a fixed idempotency key,
+    so repeats create nothing twice (V1.2 QA-13). Each change is handled on
+    its own; one failure never stops the others. Never contacts Transatel.
+    """
+    from core.jobs import JobStats
+
+    now = now or timezone.now()
+    stats = JobStats("process_plan_changes")
+    due = R.objects.filter(status=S.SCHEDULED, supplier_state=SUP.NOT_STARTED,
+                           cancel_cutoff_at__lte=now).order_by("cancel_cutoff_at")[:SCHEDULER_BATCH]
+    for request in due:
+        try:
+            after = start_supplier_work(request)
+        except Exception as exc:
+            _scheduler_failed(request, stats, exc)
+            continue
+        _scheduler_ok(request)
+        stats.add("started", int(after.supplier_state != SUP.NOT_STARTED))
+
+    waiting = (R.objects.filter(status__in=[S.SCHEDULED, S.SUPPLIER_PENDING, S.BILLING_PENDING],
+                                effective_date__lte=uk_today())
+               .exclude(supplier_state=SUP.NOT_STARTED).order_by("effective_date")[:SCHEDULER_BATCH])
+    for request in waiting:
+        before = request.status
+        try:
+            with transaction.atomic():
+                after = settle(_locked(request))
+        except Exception as exc:
+            _scheduler_failed(request, stats, exc)
+            continue
+        _scheduler_ok(request)
+        stats.add("settled", int(after.status != before))
+
+    stats.log()
+    return {"started": stats.counts.get("started", 0), "settled": stats.counts.get("settled", 0),
+            "failed": len(stats.failures), "sent_to_review": stats.counts.get("sent_to_review", 0)}
 
 
 # ── Operations and Finance actions ───────────────────────────────────────

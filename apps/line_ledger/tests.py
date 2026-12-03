@@ -13,7 +13,7 @@ from django.utils import timezone
 from apps.add_line import signals
 from apps.add_line.models import AddLineOrder, Line
 from apps.line_ledger import services
-from apps.line_ledger.models import ImmutableRecord, LineCommercialRecord as Record
+from apps.line_ledger.models import PARTS, ImmutableRecord, LineCommercialRecord as Record
 from apps.plans.models import Plan
 
 ENTRY, REVIEWER = "Ledger: Finance entry", "Ledger: Finance reviewer"
@@ -27,7 +27,9 @@ def staff(name, *groups):
 
 
 def evidence(**values):
-    return dict(evidence_reference="INV-1001", evidence_note="Checked against the March invoice.", **values)
+    # One invoice proving every part entered (V1.2 5.2: proof is recorded per part).
+    return dict(evidence_reference="INV-1001", evidence_note="Checked against the March invoice.",
+                evidence_by_part={part: "INV-1001" for part in PARTS}, **values)
 
 
 def complete_24m(**overrides):
@@ -192,12 +194,12 @@ class StatusTests(LedgerTestCase):
         self.verified(**complete_24m(contract_start=None, contract_end=None, next_renewal_date=None))
         result = services.status(self.line)
         self.assertEqual(result.reason_code, "INCOMPLETE_RECORD")
-        self.assertEqual(set(result.missing), {"contract_start", "contract_end", "next_renewal_date"})
+        self.assertEqual(set(result.missing), {"contract_dates", "renewal_date"})
 
     def test_30_day_line_needs_its_real_renewal_date(self):
         self.verified(**complete_24m(term="30D", billing_period="30_days", contract_start=None,
                                      contract_end=None, next_renewal_date=None))
-        self.assertEqual(services.status(self.line).missing, ["next_renewal_date"])
+        self.assertEqual(services.status(self.line).missing, ["renewal_date"])
 
 
 class SeedingTests(LedgerTestCase):
@@ -223,7 +225,13 @@ class SeedingTests(LedgerTestCase):
         self.assertIsNone(record.entered_by)
         status = services.status(line)
         self.assertFalse(status.available)
-        self.assertIn("next_renewal_date", status.missing)
+        # Proven by the order: price, term, VAT, the order's own promo. Not proven: renewal,
+        # contract dates, and the start date (line not live yet).
+        self.assertEqual({p: services.part_status(record, p) for p in PARTS}, {
+            "price": "verified", "term": "verified", "vat": "verified", "discount": "verified",
+            "contract_dates": "unknown", "renewal_date": "unknown", "start_date": "unknown"})
+        self.assertEqual(record.attribute_evidence["price"]["source"], "paid_order")
+        self.assertEqual(set(status.missing), {"contract_dates", "renewal_date", "start_date"})
 
     def test_seeding_is_idempotent(self):
         line = self.new_line()
@@ -315,4 +323,142 @@ class FulfilmentHookTests(LedgerTestCase):
         record = services.current(line)
         self.assertEqual((record.source_reference, record.recurring_price),
                          (order.order_reference, Decimal("9.99")))
-        self.assertEqual(record.effective_from, timezone.localdate(order.paid_at))
+        # Paying is not proof of an active line: no start date until Transatel confirms it.
+        self.assertIsNone(record.effective_from)
+        self.assertEqual(services.part_status(record, "start_date"), "unknown")
+
+
+class PerPartProofTests(LedgerTestCase):
+    """CTO V1.2 decision 5.2 / QA-04: each part verified separately, never assumed."""
+
+    def test_part_without_its_own_evidence_stays_unverified(self):
+        values = complete_24m()
+        values["evidence_by_part"] = {p: "INV-1001" for p in PARTS if p != "renewal_date"}
+        self.verified(**values)
+        record = services.current(self.line)
+        self.assertEqual(services.part_status(record, "renewal_date"), "unverified")
+        self.assertEqual(services.part_status(record, "price"), "verified")
+        result = services.status(self.line)
+        self.assertEqual((result.available, result.missing), (False, ["renewal_date"]))
+
+    def test_changing_a_value_after_its_proof_unverifies_that_part_only(self):
+        self.verified()
+        draft = services.draft_from_current(self.line, entered_by=self.clerk)
+        self.assertEqual(services.part_status(draft, "price"), "verified")  # proof carried over
+        draft.recurring_price = Decimal("11.50")
+        draft.evidence_reference, draft.evidence_note = "TICKET-7", "Price changed; credit note not yet received."
+        draft.save()
+        services.submit(draft, by=self.clerk)
+        services.approve(draft, reviewer=self.reviewer)
+        record = services.current(self.line)
+        self.assertEqual(record.recurring_price, Decimal("11.50"))
+        self.assertEqual(services.part_status(record, "price"), "unverified")
+        self.assertEqual(services.part_status(record, "renewal_date"), "verified")
+        self.assertEqual(services.status(self.line).missing, ["price"])
+
+    def test_automatic_record_can_never_verify_the_renewal_date(self):
+        line = Line.objects.create(owner=self.customer, plan=self.plan, term="12M")
+        record = Record(line=line, version=1, source=Record.Source.ADD_LINE_ORDER, source_reference="ZM-1",
+                        term="12M", billing_period="month", recurring_price=Decimal("9.99"),
+                        next_renewal_date=date(2027, 1, 2))
+        services.set_evidence(record, "renewal_date", "paid_order", "ZM-1")
+        self.assertIn("Next renewal date can't be verified automatically from 'paid_order'",
+                      "; ".join(services.problems(record)))
+
+    def test_verified_part_needs_its_values_and_a_reference(self):
+        record = services.create_draft(self.line, entered_by=self.clerk, **complete_24m())
+        record.attribute_evidence = {**record.attribute_evidence,
+                                     "price": {**record.attribute_evidence["price"], "reference": ""}}
+        record.recurring_price = None
+        found = "; ".join(services.problems(record))
+        self.assertIn("Price is marked verified but recurring_price is empty", found)
+        self.assertIn("Price is marked verified without an evidence reference", found)
+
+    def test_activation_proves_the_start_date_with_a_new_version(self):
+        line = Line.objects.create(owner=self.customer, plan=self.plan, term="12M")
+        order = self.order(line)
+        signals.send(signals.line_created, sender=AddLineOrder, order=order, line=line)
+        Line.objects.filter(pk=line.pk).update(status=Line.Status.ACTIVE, activated_at=timezone.now())
+        line.refresh_from_db()
+        signals.send(signals.line_activated, sender=AddLineOrder, line=line)
+        signals.send(signals.line_activated, sender=AddLineOrder, line=line)  # idempotent
+        record = services.current(line)
+        self.assertEqual((record.version, record.source), (2, Record.Source.ACTIVATION))
+        self.assertEqual(record.effective_from, timezone.localdate(line.activated_at))
+        self.assertEqual(record.attribute_evidence["start_date"]["source"], "supplier_readback")
+        self.assertEqual(services.part_status(record, "price"), "verified")  # carried with its proof
+        self.assertEqual(Record.objects.filter(line=line).count(), 2)
+
+    def test_activation_never_touches_a_finance_record(self):
+        self.verified(**complete_24m(effective_from=None))
+        Line.objects.filter(pk=self.line.pk).update(activated_at=timezone.now())
+        self.line.refresh_from_db()
+        self.assertIsNone(services.record_activation(self.line))
+        self.assertEqual(Record.objects.filter(line=self.line).count(), 1)
+
+    def test_vat_from_the_uk_vat_policy_when_the_order_has_none(self):
+        line = Line.objects.create(owner=self.customer, plan=self.plan, term="12M")
+        order = self.order(line)
+        order.quote = {**order.quote, "vat_rate_percent": None}
+        order.save()
+        record = services.seed_from_add_line_order(order)
+        self.assertEqual((record.vat_rate_percent, record.prices_include_vat), (Decimal("20.00"), True))
+        self.assertEqual(record.attribute_evidence["vat"]["source"], "vat_policy")
+        self.assertEqual(services.part_status(record, "vat"), "verified")
+
+    def test_plan_change_version_proves_what_the_change_proves(self):
+        self.verified()
+        bigger = Plan.objects.create(name="Max", price=Decimal("17"), duration_days=30)
+        record = services.record_plan_change(
+            self.line, reference="CH-1", approver=self.reviewer, plan=bigger, term="24M",
+            recurring_price=Decimal("16.99"), effective_from=date(2026, 12, 10),
+            contract_start=date(2026, 1, 10), contract_end=date(2028, 1, 9), evidence="LEDGER-1")
+        statuses = {p: services.part_status(record, p) for p in PARTS}
+        self.assertEqual(statuses, {
+            "price": "verified", "term": "verified", "discount": "verified", "contract_dates": "verified",
+            "start_date": "verified", "vat": "verified", "renewal_date": "unknown"})
+        self.assertEqual(services.status(self.line).missing, ["renewal_date"])
+
+
+class PerPartAdminTests(LedgerTestCase):
+    URL = "/admin/line_ledger/linecommercialrecord/"
+
+    def test_finance_gives_evidence_per_part(self):
+        self.client.force_login(self.clerk)
+        response = self.client.post(self.URL + "add/", {
+            "line": self.line.pk, "source_reference": "TICKET-9", "evidence_reference": "INV-9",
+            "evidence_note": "Checked.", "term": "24M", "billing_period": "month", "currency": "GBP",
+            "recurring_price": "12.14", "discount_kind": "none", "prices_include_vat": "true",
+            "evidence_price": "INV-9 line 3", "evidence_term": "CONTRACT-9",
+        })
+        self.assertEqual(response.status_code, 302, response.content[:2000])
+        record = Record.objects.get()
+        self.assertEqual(services.part_status(record, "price"), "verified")
+        self.assertEqual(record.attribute_evidence["price"]["reference"], "INV-9 line 3")
+        self.assertEqual(services.part_status(record, "term"), "verified")
+        self.assertEqual(services.part_status(record, "discount"), "unverified")  # no evidence given
+        self.assertEqual(services.part_status(record, "renewal_date"), "unknown")
+
+    def test_submitted_record_shows_the_proof_table(self):
+        record = self.verified()
+        self.client.force_login(self.reviewer)
+        page = self.client.get(f"{self.URL}{record.pk}/change/")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "Proof by part")
+        self.assertContains(page, "finance_entry")
+        self.assertNotContains(page, 'name="evidence_price"')
+
+
+class ProofSurvivesDatabaseTests(LedgerTestCase):
+    def test_amount_written_without_decimals_still_matches_after_reload(self):
+        # Decimal("20") in code is read back as Decimal("20.00"): still the same proven value.
+        record = services.prove_all_with(Record(
+            line=self.line, version=1, state=Record.State.VERIFIED, source=Record.Source.FINANCE_ENTRY,
+            evidence_reference="INV-1", evidence_note="n", term="24M", billing_period="month",
+            recurring_price=Decimal("6"), vat_rate_percent=Decimal("20"), prices_include_vat=True,
+            discount_kind="none"), "INV-1")
+        record.save()
+        record.refresh_from_db()
+        self.assertEqual(record.vat_rate_percent, Decimal("20.00"))
+        self.assertEqual(services.part_status(record, "vat"), "verified")
+        self.assertEqual(services.part_status(record, "price"), "verified")

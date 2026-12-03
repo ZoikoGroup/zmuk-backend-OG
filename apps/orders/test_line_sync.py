@@ -13,7 +13,8 @@ from django.core import mail
 from django.core.management import call_command
 from django.test import override_settings
 
-from apps.add_line.models import Line, LineEvent
+from apps.add_line.models import CapacityHold, Line, LineEvent
+from apps.add_line.services import capacity
 from apps.line_ledger.models import LineCommercialRecord as Record
 from apps.orders import line_sync
 from apps.orders.test_sim_fulfilment import Base, FakeTransatel, add_stock, paid_payment, plan_line
@@ -120,6 +121,21 @@ class ExactlyOneLineTests(LineSyncBase):
         self.assertEqual(self.lines().count(), 2)
         self.assertEqual(self.lines().values("sim").distinct().count(), 2)
 
+    def test_new_lines_take_over_the_reserved_slots(self):
+        """Five-line addendum 02: a paid slot moves to its line without double counting."""
+        payment = paid_payment(cart=[priced_line(quantity=2)], user=self.buyer)
+        capacity.reserve_for_checkout(self.buyer, 2, payment.order_ref)
+        capacity.mark_checkout_paid(payment.order_ref)
+        self.process(payment)
+        usage = capacity.get_usage(self.buyer)
+        self.assertEqual((usage.lines, usage.holds, usage.used), (2, 0, 2))
+        consumed = CapacityHold.objects.filter(status=CapacityHold.Status.CONSUMED)
+        self.assertEqual(set(consumed.values_list("consumed_by", flat=True)),
+                         set(self.lines().values_list("pk", flat=True)))
+        # A repeat run neither creates lines nor touches the slots again.
+        call_command("sync_checkout_lines", stdout=StringIO())
+        self.assertEqual(capacity.get_usage(self.buyer).used, 2)
+
     def test_add_a_number_line_for_the_same_sim_is_not_duplicated(self):
         payment = paid_payment(cart=[priced_line()], user=self.buyer)
         with override_settings(MAIN_CHECKOUT_LINE_SYNC_ENABLED=False):
@@ -188,6 +204,11 @@ class OwnershipTests(LineSyncBase):
         self.assertFalse(self.lines().exists())
         self.assertTrue(LineEvent.objects.filter(kind="checkout_line_conflict").exists())
         self.assertEqual(len(mail.outbox), 1)
+        # V1.2 §05: Ops alerts carry references only, no customer contact or SIM details.
+        alert = mail.outbox[0]
+        self.assertIn(payment.order_ref, alert.body)
+        for private in (payment.email, self.buyer.email, Sim.objects.get(order_reference=payment.order_ref).iccid):
+            self.assertNotIn(private, alert.body + alert.subject)
         line_sync.sync_payment(payment)  # recorded and alerted once only
         self.assertEqual(LineEvent.objects.filter(kind="checkout_line_conflict").count(), 1)
 
@@ -206,14 +227,30 @@ class OwnershipTests(LineSyncBase):
 @SYNC
 class LedgerTests(LineSyncBase):
     def test_plain_price_line_is_seeded_without_invented_dates(self):
+        from apps.line_ledger import services as ledger
+
+        self.transatel.status = "Available"  # not live yet
         payment = self.buy()
-        record = Record.objects.get(line=self.lines().get())
+        line = self.lines().get()
+        record = ledger.current(line)
         self.assertEqual((record.source, record.source_reference), ("main_checkout", payment.order_ref))
         self.assertEqual((record.recurring_price, record.term, record.billing_period),
                          (Decimal("16.99"), "24M", "month"))
         self.assertIsNone(record.next_renewal_date)
         self.assertIsNone(record.contract_start)
-        self.assertIsNone(record.vat_rate_percent)
+        self.assertIsNone(record.effective_from)  # paid is not live
+        # V1.2 5.2: UK consumer prices include VAT (company policy, confirmed by the CTO).
+        self.assertEqual((record.vat_rate_percent, record.prices_include_vat), (Decimal("20.00"), True))
+        self.assertEqual(record.attribute_evidence["vat"]["source"], "vat_policy")
+        self.assertEqual(record.attribute_evidence["price"]["source"], "paid_order")
+
+        # Transatel confirms it live → a new version proves the start date.
+        self.transatel.status = "Active"
+        line_sync.run_repair()
+        record = ledger.current(line)
+        self.assertEqual((record.version, record.source), (2, "activation"))
+        self.assertEqual(ledger.part_status(record, "start_date"), "verified")
+        self.assertEqual(set(ledger.status(line).missing), {"contract_dates", "renewal_date"})
 
     def test_discounted_or_couponed_lines_are_left_for_finance(self):
         self.buy(cart=[priced_line(price="11.89", programme="public_sector")])
@@ -223,6 +260,22 @@ class LedgerTests(LineSyncBase):
         payment.save()
         self.process(payment)
         self.assertFalse(Record.objects.exists())
+
+    def test_couponed_multi_sim_order_is_reconciliation_required(self):
+        """V1.2 5.4 / QA-05: no speculative per-line split of an order coupon."""
+        from apps.line_ledger import services as ledger
+
+        payment = paid_payment(cart=[priced_line(quantity=2)], user=self.buyer)
+        payment.payload["totals"] = {"total": "29.98", "discount": "4.00"}
+        payment.save()
+        self.process(payment)
+        self.assertEqual(self.lines().count(), 2)
+        self.assertFalse(Record.objects.exists())
+        for line in self.lines():
+            status = ledger.status(line)
+            self.assertEqual((status.available, status.reason_code), (False, "RECONCILIATION_REQUIRED"))
+        line_sync.sync_payment(payment)  # recorded once per line
+        self.assertEqual(LineEvent.objects.filter(kind="ledger_reconciliation_required").count(), 2)
 
     def test_unknown_duration_leaves_term_and_ledger_empty(self):
         self.buy(cart=[{**priced_line(), "duration": None}])
@@ -245,3 +298,66 @@ class CommandTests(LineSyncBase):
         call_command("sync_checkout_lines", stdout=out)
         self.assertIn("1 line(s) created", out.getvalue())
         self.assertEqual(self.lines().get().status, Line.Status.ACTIVE)
+
+
+@SYNC
+class JobSafetyTests(LineSyncBase):
+    """V1.2 §05 / QA-13: bounded, isolated, overlap-safe, no silent forever-retries."""
+
+    def test_overlapping_run_does_nothing(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def busy(name):
+            yield False
+
+        out = StringIO()
+        with mock.patch("apps.orders.management.commands.sync_checkout_lines.single_run", busy), \
+                mock.patch.object(line_sync, "run_repair") as run:
+            call_command("sync_checkout_lines", stdout=out)
+        run.assert_not_called()
+        self.assertIn("Another run is still in progress", out.getvalue())
+
+    def test_one_failing_payment_does_not_stop_the_others(self):
+        first = paid_payment(cart=[priced_line()], user=self.buyer)
+        second = paid_payment(cart=[priced_line()], user=self.buyer)
+        with override_settings(MAIN_CHECKOUT_LINE_SYNC_ENABLED=False):
+            self.process(first)
+            self.process(second)
+        real = line_sync.sync_payment
+
+        def flaky(payment):
+            if payment.pk == first.pk:
+                raise RuntimeError("boom")
+            return real(payment)
+
+        with mock.patch.object(line_sync, "sync_payment", side_effect=flaky):
+            stats = line_sync.run_repair()
+        self.assertEqual(stats.failures, [first.order_ref])
+        self.assertEqual(self.lines().count(), 1)
+        line_sync.run_repair()  # next run retries the failed one
+        self.assertEqual(self.lines().count(), 2)
+
+    @override_settings(MAIN_CHECKOUT_LINE_SYNC_READ_LIMIT=1)
+    def test_supplier_reads_are_bounded_per_run(self):
+        self.transatel.status = "Available"
+        self.buy(cart=[priced_line(quantity=2)])
+        self.transatel.reads = 0
+        line_sync.run_repair()
+        self.assertEqual(self.transatel.reads, 1)
+        line_sync.run_repair()  # the other line is read on the next run
+        self.assertEqual(self.transatel.reads, 2)
+        self.assertEqual(self.lines().filter(status=Line.Status.PENDING_ACTIVATION).count(), 2)
+
+    def test_line_pending_too_long_is_flagged_once_and_stays_pending(self):
+        from django.utils import timezone
+
+        self.transatel.status = "Available"
+        self.buy()
+        line = self.lines().get()
+        Line.objects.filter(pk=line.pk).update(created_at=timezone.now() - timezone.timedelta(hours=49))
+        line_sync.run_repair()
+        line_sync.run_repair()
+        self.assertEqual(LineEvent.objects.filter(kind=line_sync.OVERDUE_KIND, line=line).count(), 1)
+        line.refresh_from_db()
+        self.assertEqual(line.status, Line.Status.PENDING_ACTIVATION)

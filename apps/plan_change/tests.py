@@ -16,6 +16,7 @@ from rest_framework.test import APIClient
 
 from apps.add_line.models import Line, PortRequest
 from apps.add_line.services import porting
+from apps.line_ledger import services as ledger
 from apps.line_ledger.models import LineCommercialRecord as Record
 from apps.plan_change.models import (
     PlanChangeConsent, PlanChangeDocumentOpen, PlanChangePolicy, PlanChangeQuote, PlanChangeRequest, PlanChangeRule,
@@ -28,7 +29,9 @@ from apps.sim_change.models import LineOperationLock
 
 S = PlanChangeRequest.Status
 CONSENT_VERSION = "2026-12-test"
-LIVE = override_settings(PLAN_CHANGE_ENABLED=True, PLAN_CHANGE_CONSENT_VERSION=CONSENT_VERSION)
+# Journey logic tests run without the pilot allowlist; PilotScopeTests cover it.
+LIVE = override_settings(PLAN_CHANGE_ENABLED=True, PLAN_CHANGE_PILOT_ONLY=False,
+                         PLAN_CHANGE_CONSENT_VERSION=CONSENT_VERSION)
 PILOT = override_settings(PLAN_CHANGE_MANUAL_PILOT_ENABLED=True)
 
 
@@ -60,7 +63,7 @@ class PlanChangeTestCase(TestCase):
                                         current_msisdn="447700900918")
         self.renewal = self.today + timedelta(days=10)
         self.contract_end = self.today + timedelta(days=400)
-        self.record = Record.objects.create(
+        self.record = ledger.prove_all_with(Record(
             line=self.line, version=1, state=Record.State.VERIFIED, source=Record.Source.FINANCE_ENTRY,
             evidence_reference="INV-1", evidence_note="test", plan=self.small, term="24M",
             billing_period="month", recurring_price=Decimal("5.66"), list_price=Decimal("7.00"),
@@ -68,7 +71,8 @@ class PlanChangeTestCase(TestCase):
             vat_rate_percent=Decimal("20"), prices_include_vat=True,
             contract_start=self.today - timedelta(days=330), contract_end=self.contract_end,
             next_renewal_date=self.renewal, effective_from=self.today - timedelta(days=330),
-        )
+        ), "INV-1")
+        self.record.save()
         self.policy = PlanChangePolicy.objects.create(
             version="test-1", policy_text="Upgrades any time; downgrades at the end of your minimum term.",
             new_contract_message="This starts a new minimum term.",
@@ -506,3 +510,134 @@ class AdminTests(PlanChangeTestCase):
     def test_roles(self):
         names = set(Group.objects.filter(name__startswith="Plan change:").values_list("name", flat=True))
         self.assertEqual(len(names), 5)
+
+
+# ── CTO Addendum V1.2 (go-live decision) ────────────────────────────────
+
+
+def pilot(user_ids="", line_ids="", **extra):
+    return override_settings(PLAN_CHANGE_ENABLED=True, PLAN_CHANGE_PILOT_ONLY=True,
+                             PLAN_CHANGE_PILOT_USER_IDS=user_ids, PLAN_CHANGE_PILOT_LINE_IDS=line_ids,
+                             PLAN_CHANGE_CONSENT_VERSION=CONSENT_VERSION, **extra)
+
+
+class PilotScopeTests(PlanChangeTestCase):
+    """QA-11: pilot allowlist enforced in the API even with the main switch ON."""
+
+    def test_switch_on_with_empty_lists_denies_everyone(self):
+        with pilot():
+            self.assertEqual(self.client.get(self.url("eligible/")).status_code, 503)
+            self.assertEqual(self.quote().status_code, 503)
+            line = self.client.get("/api/v1/lines/").json()["lines"][0]
+            self.assertEqual(line["change_block_reason"]["code"], "not_available")
+
+    def test_account_listed_but_line_not_listed_is_denied(self):
+        other_line = Line.objects.create(owner=self.customer, plan=self.small, term="24M",
+                                         status=Line.Status.ACTIVE)
+        with pilot(str(self.customer.pk), str(other_line.uuid)):
+            self.assertEqual(self.quote().status_code, 503)
+
+    def test_line_listed_but_account_not_listed_is_denied(self):
+        with pilot("999", str(self.line.uuid)):
+            self.assertEqual(self.quote().status_code, 503)
+
+    def test_listed_account_and_line_can_quote_live(self):
+        with pilot(str(self.customer.pk), str(self.line.uuid).upper()):
+            response = self.quote()
+            self.assertEqual(response.status_code, 201, response.content)
+            self.assertFalse(response.json()["dry_run"])
+
+    def test_too_many_pilot_lines_closes_the_pilot(self):
+        lines = ",".join([str(self.line.uuid)] + [f"00000000-0000-0000-0000-{i:012d}" for i in range(10)])
+        with pilot(str(self.customer.pk), lines):
+            self.assertEqual(self.quote().status_code, 503)
+
+    def test_dry_run_tester_outside_the_pilot_still_gets_dry_run_only(self):
+        tester = staff("tester", "Plan change: Dry-run tester")
+        Line.objects.filter(pk=self.line.pk).update(owner=tester)
+        self.client.force_authenticate(tester)
+        with pilot():
+            self.assertTrue(self.quote().json()["dry_run"])
+
+
+@LIVE
+class SchedulerSafetyTests(PlanChangeTestCase):
+    """QA-13: failures are isolated, bounded and end in the exception queue."""
+
+    def test_one_failing_change_does_not_stop_the_run_and_goes_to_review_at_the_limit(self):
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(cancel_cutoff_at=timezone.now() - timedelta(minutes=1))
+        with mock.patch.object(transitions, "start_supplier_work", side_effect=RuntimeError("db hiccup")):
+            for attempt in range(1, 4):
+                result = transitions.process_due()
+                self.assertEqual(result["failed"], 1)
+        change.refresh_from_db()
+        self.assertEqual((change.status, change.scheduler_failures), (S.MANUAL_REVIEW, 3))
+        self.assertIn("Scheduler failed 3 times", change.status_reason)
+        self.assertEqual(result["sent_to_review"], 1)
+
+    def test_success_resets_the_failure_count(self):
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(
+            cancel_cutoff_at=timezone.now() - timedelta(minutes=1), scheduler_failures=2)
+        transitions.process_due()
+        change.refresh_from_db()
+        self.assertEqual((change.supplier_state, change.scheduler_failures), ("waiting", 0))
+
+    def test_repeated_runs_create_one_work_item(self):
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(cancel_cutoff_at=timezone.now() - timedelta(minutes=1))
+        for _ in range(3):
+            transitions.process_due()
+        self.assertEqual(PlanChangeSupplierCommand.objects.filter(request=change).count(), 1)
+
+    def test_overlapping_run_does_nothing(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def busy(name):
+            yield False
+
+        out = StringIO()
+        with mock.patch("apps.plan_change.management.commands.process_plan_changes.single_run", busy), \
+                mock.patch.object(transitions, "process_due") as process:
+            call_command("process_plan_changes", stdout=out)
+        process.assert_not_called()
+        self.assertIn("Another run is still in progress", out.getvalue())
+
+
+@LIVE
+class StuckLockTests(PlanChangeTestCase):
+    """V1.2 §03: stuck locks are reported once, never released automatically."""
+
+    def test_orphaned_lock_is_alerted_once_and_kept(self):
+        from apps.sim_change.services import line_lock
+
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(status=S.CANCELLED)  # ended without releasing
+        mail.outbox.clear()
+        self.assertEqual(line_lock.alert_stuck_locks(), 1)
+        self.assertEqual(line_lock.alert_stuck_locks(), 0)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("locked", mail.outbox[0].subject)
+        self.assertNotIn("cust@example.com", mail.outbox[0].body)
+        lock = LineOperationLock.objects.get(reference=change.reference)
+        self.assertIsNone(lock.released_at)
+        self.assertIsNotNone(lock.stale_alerted_at)
+
+    def test_change_scheduled_for_a_future_date_is_not_stuck(self):
+        from apps.sim_change.services import line_lock
+
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(updated_at=timezone.now() - timedelta(days=20))
+        self.assertEqual(line_lock.alert_stuck_locks(), 0)
+
+    def test_no_progress_after_the_limit_is_stuck(self):
+        from apps.sim_change.services import line_lock
+
+        change = self.live_change()
+        PlanChangeRequest.objects.filter(pk=change.pk).update(status=S.SUPPLIER_PENDING, effective_date=self.today)
+        lock = LineOperationLock.objects.get(reference=change.reference)
+        self.assertEqual(line_lock.stuck_reason(lock), "")
+        PlanChangeRequest.objects.filter(pk=change.pk).update(updated_at=timezone.now() - timedelta(hours=73))
+        self.assertIn("no progress", line_lock.stuck_reason(lock))

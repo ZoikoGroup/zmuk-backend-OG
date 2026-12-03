@@ -218,7 +218,6 @@ def _alert_held(port: PortRequest, operation: str) -> None:
 
     notify_team_of_held_transfer(
         line_ref=str(port.line.uuid),
-        customer_email=port.line.owner.email,
         code_type=port.code_type,
         operation=operation,
     )

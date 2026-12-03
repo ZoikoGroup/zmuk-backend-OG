@@ -10,11 +10,17 @@ Run periodically while MAIN_CHECKOUT_LINE_SYNC_ENABLED is on, e.g.:
    become ACTIVE only when the subscriber is live (read-only call).
 
 --dry-run lists what would be created without writing anything.
+
+Only one run at a time (an overlapping run exits without doing anything),
+at most MAIN_CHECKOUT_LINE_SYNC_READ_LIMIT supplier reads per run, and lines
+still pending after MAIN_CHECKOUT_LINE_SYNC_OVERDUE_HOURS are flagged once
+for Operations (Line events: checkout_line_activation_overdue).
 """
 
 from django.core.management.base import BaseCommand
 
 from apps.orders import line_sync
+from core.jobs import single_run
 
 
 class Command(BaseCommand):
@@ -24,19 +30,21 @@ class Command(BaseCommand):
         parser.add_argument("--dry-run", action="store_true", help="Only report; change nothing.")
 
     def handle(self, *args, dry_run=False, **options):
-        payments = list(line_sync.payments_to_repair())
         if dry_run:
+            payments = list(line_sync.payments_to_repair())
             for payment in payments:
                 self.stdout.write(f"Would sync {payment.order_ref} (user {payment.user_id})")
             self.stdout.write(self.style.SUCCESS(f"Would check {len(payments)} payment(s)."))
             return
 
-        created = conflicts = 0
-        for payment in payments:
-            result = line_sync.sync_payment(payment)
-            created += len(result.created)
-            conflicts += len(result.conflicts)
-        activated = sum(1 for line in line_sync.pending_lines() if line_sync.confirm_activation(line))
-        self.stdout.write(self.style.SUCCESS(
-            f"Checked {len(payments)} payment(s): {created} line(s) created, {conflicts} conflict(s), "
-            f"{activated} line(s) confirmed active."))
+        with single_run("sync_checkout_lines") as held:
+            if not held:
+                self.stdout.write(self.style.WARNING("Another run is still in progress; nothing done."))
+                return
+            stats = line_sync.run_repair()
+        count = stats.counts.get
+        style = self.style.WARNING if stats.failures else self.style.SUCCESS
+        self.stdout.write(style(
+            f"Checked {count('payments_checked', 0)} payment(s): {count('lines_created', 0)} line(s) created, "
+            f"{count('conflicts', 0)} conflict(s), {count('lines_activated', 0)} line(s) confirmed active, "
+            f"{count('overdue_flagged', 0)} flagged overdue, {len(stats.failures)} failed."))

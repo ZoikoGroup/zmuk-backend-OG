@@ -1,12 +1,15 @@
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from apps.add_line.models import AddLineOrder, Line, LineClaim, PortRequest
-from apps.add_line.services import claims
+from apps.add_line.models import (
+    AddLineOrder, CapacityHold, Line, LineCapOverride, LineClaim, LineEvent, PortRequest,
+)
+from apps.add_line.services import capacity, claims
 from apps.plans.models import Plan
 from apps.sims.models import Order as SimOrder
 from apps.sims.models import Sim
@@ -101,6 +104,128 @@ class ClaimTests(TestCase):
         with self.assertRaises(claims.ClaimError) as ctx:
             claims.approve(claim, reviewer=None)
         self.assertEqual(ctx.exception.code, "SIM_ALREADY_LINKED")
+
+
+@override_settings(MAX_CONSUMER_LINES=5, ADD_LINE_CLAIM_AUTO_APPROVE=True)
+class ClaimLineLimitTests(TestCase):
+    """Five-line addendum 03: a claim at the limit waits for assisted review."""
+
+    setUp = ClaimTests.setUp
+    claim = ClaimTests.claim
+
+    def fill(self, n=5):
+        for _ in range(n):
+            Line.objects.create(owner=self.user, status=Line.Status.ACTIVE)
+
+    def test_strong_claim_at_the_limit_is_held_not_approved(self):
+        self.fill()
+        resp = self.claim(iccid=ICCID, order_reference="ZK-100")
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.json()["status"], "submitted")  # same answer as any queued claim
+        claim = LineClaim.objects.get()
+        self.assertTrue(claim.evidence["at_line_limit"])
+        self.assertEqual(Line.objects.filter(owner=self.user).count(), 5)  # nothing added or removed
+        self.assertTrue(LineEvent.objects.filter(kind="claim_held_line_limit").exists())
+
+    def test_support_cannot_approve_at_the_limit_without_an_exception(self):
+        self.fill()
+        claim = LineClaim.objects.create(owner=self.user, matched_sim=self.sim)
+        with self.assertRaises(claims.ClaimError) as ctx:
+            claims.approve(claim, reviewer=None)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("LINE_LIMIT_REACHED", 409))
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, LineClaim.Status.SUBMITTED)
+
+    def test_approved_exception_lets_support_approve(self):
+        self.fill()
+        LineCapOverride.objects.create(owner=self.user, max_lines=6, reason="agreed with customer")
+        claim = LineClaim.objects.create(owner=self.user, matched_sim=self.sim)
+        claims.approve(claim, reviewer=None)
+        self.assertEqual(Line.objects.filter(owner=self.user).count(), 6)
+
+    def test_website_sim_uses_its_own_paid_slot(self):
+        """A SIM this account bought on the website is already counted: no double count."""
+        self.fill(4)
+        capacity.reserve_for_checkout(self.user, 1, "ZK-100")
+        capacity.mark_checkout_paid("ZK-100")  # 4 lines + 1 paid slot = full
+        resp = self.claim(iccid=ICCID, order_reference="ZK-100")
+        self.assertEqual(resp.json()["status"], "approved")
+        usage = capacity.get_usage(self.user)
+        self.assertEqual((usage.lines, usage.holds, usage.used), (5, 0, 5))
+        hold = CapacityHold.objects.get(checkout_reference="ZK-100")
+        self.assertEqual((hold.status, hold.consumed_by), (CapacityHold.Status.CONSUMED, Line.objects.get(sim=self.sim)))
+
+    def test_another_accounts_order_slot_is_not_used(self):
+        other = User.objects.create_user("carol", "carol@example.com", "pw")
+        capacity.reserve_for_checkout(other, 1, "ZK-100")
+        self.fill()
+        claim = LineClaim.objects.create(owner=self.user, matched_sim=self.sim)
+        with self.assertRaises(claims.ClaimError):
+            claims.approve(claim, reviewer=None)
+
+
+@override_settings(MAX_CONSUMER_LINES=5)
+class OverLimitAccountTests(TestCase):
+    """Addendum 01: accounts already above five are flagged once, never suspended."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("alice", "alice@example.com", "pw")
+        self.other = User.objects.create_user("bob", "bob@example.com", "pw")
+
+    def give(self, user, n, status=Line.Status.ACTIVE):
+        for _ in range(n):
+            Line.objects.create(owner=user, status=status)
+
+    def alerts(self):
+        return [m for m in mail.outbox if "above the line limit" in m.subject]
+
+    def test_over_limit_account_is_flagged_once_without_pii(self):
+        self.give(self.user, 7)
+        self.give(self.other, 5)  # at the limit, not over
+        self.assertEqual(capacity.flag_over_limit_accounts(), 1)
+        self.assertEqual(capacity.flag_over_limit_accounts(), 0)  # no repeat
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(f"account {self.user.pk}", alerts[0].subject)
+        self.assertIn("(7/5)", alerts[0].subject)
+        self.assertNotIn("alice@example.com", alerts[0].body)
+        self.assertEqual(Line.objects.filter(owner=self.user, status=Line.Status.ACTIVE).count(), 7)
+
+    def test_new_alert_only_when_the_count_rises(self):
+        self.give(self.user, 6)
+        capacity.flag_over_limit_accounts()
+        self.give(self.user, 1)
+        self.assertEqual(capacity.flag_over_limit_accounts(), 1)
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_terminated_lines_and_overrides_are_respected(self):
+        self.give(self.user, 5)
+        self.give(self.user, 3, status=Line.Status.TERMINATED)
+        self.give(self.other, 7)
+        LineCapOverride.objects.create(owner=self.other, max_lines=8, reason="business account")
+        self.assertEqual(capacity.over_limit_accounts(), [])
+
+    def test_a_lower_override_is_respected_too(self):
+        self.give(self.user, 3)
+        LineCapOverride.objects.create(owner=self.user, max_lines=2, reason="restricted")
+        self.assertEqual([pk for pk, _ in capacity.over_limit_accounts()], [self.user.pk])
+
+    def test_over_limit_account_cannot_add_more(self):
+        self.give(self.user, 6)
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.reserve_for_checkout(self.user, 1, "CHK-X")
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.acquire_hold(self.user)
+
+    def test_runs_in_the_existing_cron(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.give(self.user, 6)
+        out = StringIO()
+        call_command("release_expired_line_holds", stdout=out)
+        self.assertIn("flagged 1 account(s) over the line limit", out.getvalue())
 
 
 @override_settings(MAX_CONSUMER_LINES=5)

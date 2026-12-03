@@ -116,31 +116,126 @@ def notify_team_of_sim_problem(order_ref, customer_email, status_label, detail, 
         return False
 
 
-def notify_team_of_held_transfer(line_ref, customer_email, code_type, operation):
+def _send_ops_alert(subject, lines, log_ref):
+    """Send one Operations alert. Never raises.
+
+    Operations alerts carry references only, never customer contact details,
+    ICCID, IMSI, activation data or account details (Plan change V1.2 §04):
+    staff open the record in Django admin for the rest.
+    """
+    try:
+        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "noreply@zoikomobile.co.uk"
+        EmailMessage(subject=subject, body="\n".join(lines), from_email=from_email,
+                     to=purchase_recipients()).send(fail_silently=False)
+        return True
+    except Exception:
+        logger.exception("Could not send Operations alert for %s", log_ref)
+        return False
+
+
+def notify_team_of_held_transfer(line_ref, code_type, operation):
     """Email the team that a waiting PAC/STAC is held because another change
     holds the line (one change per line). Never raises."""
-    try:
-        lines = [
+    return _send_ops_alert(
+        f"ACTION NEEDED: number transfer held on line {_clean(line_ref)}",
+        [
             f"A customer's {_clean(code_type)} number transfer is ready to send, but it is being held because "
             f"another change ({_clean(operation)}) is in progress on the same line.",
             "",
             f"Line: {_clean(line_ref)}",
-            f"Customer email: {_clean(customer_email)}",
             "",
             "The transfer will be sent automatically once the other change has finished. "
             "Check that change is moving, because a PAC/STAC expires 30 days after the customer received it.",
             "",
             "Find it in Django admin: Add line > Port requests > search the line.",
             "This is an automatic notification from the Zoiko Mobile backend.",
-        ]
-        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "noreply@zoikomobile.co.uk"
-        EmailMessage(
-            subject=f"ACTION NEEDED: number transfer held on line {_clean(line_ref)}",
-            body="\n".join(lines),
-            from_email=from_email,
-            to=purchase_recipients(),
-        ).send(fail_silently=False)
-        return True
-    except Exception:
-        logger.exception("Could not send held-transfer alert for line %s", line_ref)
-        return False
+        ],
+        line_ref,
+    )
+
+
+def notify_team_of_line_conflict(order_ref, reason):
+    """Email the team that a paid website checkout could not get its Line
+    because of an ownership conflict. Never raises."""
+    return _send_ops_alert(
+        f"ACTION NEEDED: line not created for {_clean(order_ref)} (ownership conflict)",
+        [
+            "A paid website order's SIM could not be added to the customer's account because of an ownership "
+            "conflict. The SIM was NOT moved between accounts.",
+            "",
+            f"Order reference: {_clean(order_ref)}",
+            f"Reason: {_clean(reason)}",
+            "",
+            "Check who owns this SIM before doing anything.",
+            "Find it in Django admin: Add line > Line events > search the order reference.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        order_ref,
+    )
+
+
+def notify_team_of_line_limit_hold(order_ref, reason):
+    """Email the team that a PAID website order was held because the account
+    has no free line slot (five-line limit addendum 04). Never raises."""
+    return _send_ops_alert(
+        f"ACTION NEEDED: paid order {_clean(order_ref)} held by the five-line limit",
+        [
+            "A customer paid for a website order, but their account has no free line slot left, so the SIMs "
+            "were NOT sent to Transatel and no line was activated.",
+            "",
+            f"Order reference: {_clean(order_ref)}",
+            f"Reason: {_clean(reason)}",
+            "",
+            "Contact the customer and agree a resolution: an approved exception (Add line > Line cap overrides), "
+            "or a refund. After an approved exception, set the order's 'Sim status' back to Pending in admin; "
+            "the limit is checked again before anything is activated. After a refund, set it to Handled manually "
+            "and release the order's slots (Add line > Capacity holds > search the order reference).",
+            "Find the order in Django admin: Orders > Checkout payments > search the order reference.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        order_ref,
+    )
+
+
+def notify_team_of_over_limit_account(account_id, occupied, limit):
+    """Email the team that an account holds more lines than its limit
+    (five-line addendum 01: flag for review, never suspend). Never raises."""
+    return _send_ops_alert(
+        f"REVIEW: account {_clean(account_id)} is above the line limit ({_clean(occupied)}/{_clean(limit)})",
+        [
+            "An account holds more mobile lines than its limit allows. Nothing has been suspended or removed, "
+            "and the account can't add another line until this is resolved.",
+            "",
+            f"Account ID: {_clean(account_id)}",
+            f"Lines (including lines being set up): {_clean(occupied)}",
+            f"Limit: {_clean(limit)}",
+            "",
+            "Operations/Security: review how the account got here. Either approve an exception "
+            "(Add line > Line cap overrides) or agree a resolution with the customer. Do not terminate "
+            "an active service without that agreement.",
+            "Find the lines in Django admin: Add line > Lines > filter by owner ID.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        f"account {account_id}",
+    )
+
+
+def notify_team_of_stuck_lock(line_ref, operation, reference, held_hours):
+    """Email the team that a line has been locked by one change for too long.
+    The lock is never released automatically. Never raises."""
+    return _send_ops_alert(
+        f"ACTION NEEDED: line {_clean(line_ref)} locked for {held_hours} hours",
+        [
+            f"A {_clean(operation)} has held line {_clean(line_ref)} for {held_hours} hours. While it is held, "
+            "no other change (plan change, SIM change or number transfer) can run on this line.",
+            "",
+            f"Line: {_clean(line_ref)}",
+            f"Held by: {_clean(operation)} {_clean(reference)}",
+            "",
+            "Check whether that change is still moving. Finish or cancel it through its own queue; do not delete "
+            "the lock by hand, because the change may already have been made with the network.",
+            "Find it in Django admin: Sim change > Line operation locks.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        line_ref,
+    )

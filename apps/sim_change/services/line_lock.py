@@ -25,6 +25,9 @@ Conflicts carry a customer-safe reason and a way to get help. The transfer
 side can be switched off with LINE_LOCK_ENFORCE_ON_PORTS (rollback).
 """
 
+import logging
+from datetime import timedelta
+
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -32,6 +35,8 @@ from django.utils import timezone
 from apps.add_line.models import Line, PortRequest
 
 from ..models import LineOperationLock
+
+logger = logging.getLogger("apps.sim_change")
 
 SUPPORT_ROUTE = "You can try again once it has finished, or contact our support team if you need help."
 
@@ -72,8 +77,22 @@ def busy_from_lock(lock: LineOperationLock) -> LineBusy:
 
 
 def ports_enforced() -> bool:
-    """Rollback switch for the transfer side of the lock (default on)."""
-    return bool(getattr(settings, "LINE_LOCK_ENFORCE_ON_PORTS", True))
+    """Whether transfers must respect the lock (default yes).
+
+    Emergency bypass only (V1.2 §03): LINE_LOCK_ENFORCE_ON_PORTS=False AND
+    LINE_LOCK_PORT_BYPASS_INCIDENT set to the incident reference that holds
+    the Security / Network Ops authorisation. Without an incident reference
+    the switch is ignored and the lock stays on. Every bypass is logged.
+    """
+    if getattr(settings, "LINE_LOCK_ENFORCE_ON_PORTS", True):
+        return True
+    incident = (getattr(settings, "LINE_LOCK_PORT_BYPASS_INCIDENT", "") or "").strip()
+    if not incident:
+        logger.error("LINE_LOCK_ENFORCE_ON_PORTS is off but LINE_LOCK_PORT_BYPASS_INCIDENT is empty: "
+                     "the transfer lock check stays ON")
+        return True
+    logger.warning("Transfer line-lock check BYPASSED under incident %s", incident[:64])
+    return False
 
 
 def lock_line_row(line_id) -> Line:
@@ -158,3 +177,77 @@ def release(line, reference: str, reason: str = "") -> bool:
         line=line, reference=str(reference), released_at__isnull=True,
     ).update(released_at=timezone.now(), release_reason=reason[:64])
     return bool(updated)
+
+
+# ── Stuck locks (V1.2 §03: safe timeout / recovery) ─────────────────────
+
+
+def _holder(lock):
+    """The change holding the lock, or None if it can't be found."""
+    if lock.operation == LineOperationLock.Operation.PLAN_CHANGE:
+        from apps.plan_change.models import PlanChangeRequest
+
+        return PlanChangeRequest.objects.filter(reference=lock.reference).first()
+    if lock.operation == LineOperationLock.Operation.SIM_TYPE_CHANGE:
+        from ..models import SimTypeChangeCase
+
+        return SimTypeChangeCase.objects.filter(uuid=lock.reference).first()
+    return None
+
+
+def stuck_reason(lock, now=None) -> str:
+    """Why this held lock looks stuck, or "" if it looks fine.
+
+    * Orphaned: the change holding it has finished (or can't be found) but
+      the lock was not released.
+    * No progress: the holder hasn't moved for LINE_LOCK_STALE_HOURS, except
+      a plan change that is simply SCHEDULED for a future effective date.
+    """
+    from apps.plan_change.models import PlanChangeRequest
+    from apps.plan_change.services.gate import uk_today
+
+    from ..models import SimTypeChangeCase
+
+    now = now or timezone.now()
+    holder = _holder(lock)
+    if holder is None:
+        return "the change holding the lock can't be found"
+    if isinstance(holder, PlanChangeRequest):
+        if holder.is_terminal:
+            return f"plan change {holder.reference} has ended ({holder.status}) but still holds the line"
+        if holder.status == PlanChangeRequest.Status.SCHEDULED and holder.effective_date > uk_today():
+            return ""
+    elif isinstance(holder, SimTypeChangeCase) and holder.status in SimTypeChangeCase.TERMINAL_STATUSES:
+        return f"SIM type change has ended ({holder.status}) but still holds the line"
+    hours = getattr(settings, "LINE_LOCK_STALE_HOURS", 72)
+    if holder.updated_at <= now - timedelta(hours=hours):
+        return f"no progress for more than {hours} hours"
+    return ""
+
+
+def alert_stuck_locks(now=None) -> int:
+    """Alert Operations once per stuck lock. Never releases a lock.
+
+    A stuck lock is resolved by finishing or cancelling its change through
+    that change's own queue (which releases it), because the change may
+    already have been made with the network. Returns how many were alerted.
+    """
+    from core.notify import notify_team_of_stuck_lock
+
+    now = now or timezone.now()
+    alerted = 0
+    for lock in LineOperationLock.objects.filter(released_at__isnull=True, stale_alerted_at__isnull=True) \
+            .select_related("line"):
+        reason = stuck_reason(lock, now)
+        if not reason:
+            continue
+        claimed = LineOperationLock.objects.filter(pk=lock.pk, stale_alerted_at__isnull=True) \
+            .update(stale_alerted_at=now)
+        if not claimed:
+            continue  # another run alerted it
+        held_hours = int((now - lock.acquired_at).total_seconds() // 3600)
+        logger.warning("Stuck line lock %s on line %s: %s", lock.reference, lock.line.uuid, reason)
+        notify_team_of_stuck_lock(str(lock.line.uuid), f"{operation_label(lock.operation)} ({reason})",
+                                  lock.reference, held_hours)
+        alerted += 1
+    return alerted

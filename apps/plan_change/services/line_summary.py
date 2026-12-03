@@ -2,8 +2,9 @@
 
 Everything comes from verified sources; anything not verified is null:
 
-* price, contract dates and renewal date from the line's VERIFIED ledger record
-  (the customer's real payable price, never the catalogue);
+* price, contract dates and renewal date from the line's VERIFIED ledger record,
+  each only when that part is proven with its own evidence (V1.2 5.2) —
+  the customer's real payable price, never the catalogue;
 * minutes / texts / plan version from the plan's live approved tariff;
 * `balance_owed` is always null: no billing system exists yet (C6);
 * `managed_by_account_holder` is always false: only the account holder
@@ -66,27 +67,36 @@ def summary(line, user) -> dict:
     record = ledger.current(line)
     status = ledger.status(line)
     details = eligibility.plan_details(line.plan) if line.plan_id else {}
-    mode = mode_for(user)
+    mode = mode_for(user, line)  # pilot scope is per line (V1.2 QA-11)
     block = _block(line, mode, status.available)
-    end = record.contract_end if record else None
+
+    # Only parts proven with their own evidence are shown (V1.2 5.2).
+    def proven(part):
+        return ledger.is_verified(record, part)
+
+    price = record.recurring_price if proven("price") else None
+    start = record.contract_start if proven("contract_dates") else None
+    end = record.contract_end if proven("contract_dates") else None
+    renewal = record.next_renewal_date if proven("renewal_date") else None
+    term = (record.term if proven("term") else "") or line.term
     return {
         "nickname": line.nickname or None,
         "plan": {
             "id": line.plan_id,
             "name": line.plan.name if line.plan_id else None,
-            "price": str(record.recurring_price) if record and record.recurring_price is not None else None,
+            "price": str(price) if price is not None else None,
             "data_allowance": details.get("data_allowance"),
             "minutes": details.get("calls"),
             "texts": details.get("texts"),
             "plan_version": details.get("plan_version"),
         } if line.plan_id else None,
         "contract": {
-            "term": (record.term if record and record.term else line.term) or None,
-            "start_date": record.contract_start.isoformat() if record and record.contract_start else None,
+            "term": term or None,
+            "start_date": start.isoformat() if start else None,
             "end_date": end.isoformat() if end else None,
             "months_remaining": months_remaining(end, uk_today()),
         },
-        "renewal_date": record.next_renewal_date.isoformat() if record and record.next_renewal_date else None,
+        "renewal_date": renewal.isoformat() if renewal else None,
         "balance_owed": None,
         "managed_by_account_holder": False,
         "owner_display_name": None,
