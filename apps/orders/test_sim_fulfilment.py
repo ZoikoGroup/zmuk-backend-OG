@@ -1,13 +1,16 @@
 """Paid checkouts activate their SIMs on the server (incident 1 Dec 2026).
 
 Transatel is always faked here: `apps.sims.fulfilment.get_service` is patched,
-so no test can reach the live API.
+so no test can reach the live API. Stripe is faked too
+(`payment_verification.retrieve_intent`), and the purchase supplier-write
+switch is turned on in `Base` (it is off by default, U4/G4).
 """
 
 from datetime import timedelta
 from io import StringIO
 from types import SimpleNamespace
 from unittest import mock
+from uuid import uuid4
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -21,6 +24,7 @@ from apps.orders import sim_fulfilment
 from apps.orders.models import CheckoutPayment
 from apps.orders.views import _process_checkout_payment
 from apps.sim_orders.models import SimCartOrder
+from apps.sims import supplier_switch
 from apps.sims.models import Order, Sim
 from apps.sims.transatel.exceptions import TransatelAPIError
 
@@ -75,7 +79,7 @@ def add_stock(n=1, sim="esim", start=1):
 def paid_payment(cart=None, **extra):
     fields = {
         "email": "buyer@example.com", "amount_pence": 1499, "currency": "gbp",
-        "status": CheckoutPayment.STATUS_PAID, "stripe_payment_intent_id": "pi_test",
+        "status": CheckoutPayment.STATUS_PAID, "stripe_payment_intent_id": f"pi_test_{uuid4().hex[:12]}",
         "payload": {
             "billingAddress": {"firstName": "Bo", "lastName": "Buyer", "email": "buyer@example.com",
                                "city": "", "street": "", "zip": "", "houseNumber": "", "companyName": ""},
@@ -86,11 +90,20 @@ def paid_payment(cart=None, **extra):
     return CheckoutPayment.objects.create(**{**fields, **extra})
 
 
+def stripe_intent_for(intent_id):
+    """What Stripe would say about a checkout's pinned payment: paid in full."""
+    payment = CheckoutPayment.objects.get(stripe_payment_intent_id=intent_id)
+    return {"id": intent_id, "status": "succeeded", "livemode": False,
+            "amount": payment.amount_pence, "amount_received": payment.amount_pence,
+            "currency": payment.currency, "metadata": {"order_ref": payment.order_ref},
+            "latest_charge": {"id": "ch_1", "refunded": False, "amount_refunded": 0, "disputed": False}}
+
+
 def sim_alerts():
     return [m for m in mail.outbox if m.subject.startswith("ACTION NEEDED")]
 
 
-@override_settings(SIM_FULFILMENT_MODE="inline")
+@override_settings(SIM_FULFILMENT_MODE="inline", STRIPE_SECRET_KEY="sk_test_dummy")
 class Base(TestCase):
 
     def setUp(self):
@@ -98,6 +111,12 @@ class Base(TestCase):
         patcher = mock.patch("apps.sims.fulfilment.get_service", side_effect=lambda: self.transatel)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Activation re-checks the payment with Stripe (U4/G1): fake a paid one.
+        stripe_patch = mock.patch("apps.orders.payment_verification.retrieve_intent", side_effect=stripe_intent_for)
+        stripe_patch.start()
+        self.addCleanup(stripe_patch.stop)
+        # Supplier writes are OFF by default (U4/G4); these tests run with them on.
+        supplier_switch.set_switch("purchase", True, reason="Tests: purchase writes on")
 
     def process(self, payment):
         with self.captureOnCommitCallbacks(execute=True):
@@ -367,8 +386,9 @@ class EndToEndTests(Base):
     def test_stripe_webhook_activates_the_sim(self):
         add_stock()
         payment = paid_payment(status=CheckoutPayment.STATUS_PENDING)
-        event = {"type": "payment_intent.succeeded",
-                 "data": {"object": {"id": "pi_test", "metadata": {"order_ref": payment.order_ref}}}}
+        event = {"id": "evt_1", "type": "payment_intent.succeeded",
+                 "data": {"object": {"id": payment.stripe_payment_intent_id,
+                                     "metadata": {"order_ref": payment.order_ref}}}}
         with mock.patch("apps.orders.views.stripe.Webhook.construct_event", return_value=event), \
                 self.captureOnCommitCallbacks(execute=True):
             res = self.client.post("/api/v1/checkout/webhook/", data=b"{}", content_type="application/json",
@@ -378,22 +398,24 @@ class EndToEndTests(Base):
         self.assertEqual(payment.sim_status, CheckoutPayment.SIM_DONE)
         self.assertEqual(len(self.transatel.activations), 1)
 
-    def test_page_confirm_activates_the_sim_and_reports_status(self):
+    def test_page_confirm_only_reports_status(self):
+        # U4/G1: the browser can no longer mark an order paid or start activation.
         add_stock()
         payment = paid_payment(status=CheckoutPayment.STATUS_PENDING)
-        plain = {"id": "pi_test", "status": "succeeded", "metadata": {}}
-        intent = SimpleNamespace(**plain, to_dict=lambda: dict(plain))  # like a Stripe object
         client = APIClient()
-        with mock.patch("apps.orders.views.stripe.PaymentIntent.retrieve", return_value=intent), \
-                self.captureOnCommitCallbacks(execute=True):
+        with self.captureOnCommitCallbacks(execute=True):
             res = client.post("/api/v1/checkout/confirm/",
-                              {"order_ref": payment.order_ref, "payment_intent_id": "pi_test"}, format="json")
+                              {"order_ref": payment.order_ref, "payment_intent_id": payment.stripe_payment_intent_id},
+                              format="json")
         self.assertEqual(res.status_code, 200)
-        self.assertTrue(res.json()["processed"])
-        self.assertEqual(len(self.transatel.activations), 1)
+        self.assertEqual(res.json()["status"], "pending")
+        self.assertFalse(res.json()["processed"])
+        self.assertEqual(self.transatel.activations, [])
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, CheckoutPayment.STATUS_PENDING)
 
         status = client.get(f"/api/v1/checkout/order-status/{payment.order_ref}/").json()
-        self.assertEqual(status["sim_status"], "done")
+        self.assertEqual(status["status"], "pending")
 
 
 class SimOrderEndpointTests(Base):

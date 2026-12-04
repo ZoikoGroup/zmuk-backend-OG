@@ -9,6 +9,12 @@ class TransatelNotConfigured(TransatelError):
     """Raised when client credentials are missing from settings/env."""
 
 
+class SupplierWritesBlocked(TransatelError):
+    """Raised BEFORE a request that would change something at Transatel, when
+    the supplier-write switch for that journey is off (CTO directive v1.3,
+    U4/G4). Nothing was sent, so callers can treat it as a clean failure."""
+
+
 class TransatelAuthError(TransatelError):
     """Raised when an OAuth2 access token could not be obtained."""
 

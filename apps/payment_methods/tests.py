@@ -412,8 +412,10 @@ class MainCheckoutTests(Base):
         intent = {"id": "pi_123", "status": "succeeded", "customer": cus, "livemode": False,
                   "payment_method": "pm_paid", "metadata": {"order_ref": payment.order_ref}}
         event = {"type": "payment_intent.succeeded", "data": {"object": intent}}
+        # The payment check itself (U4/G1) is tested in apps/orders; here it passes.
+        from apps.orders.payment_verification import Verdict
         with mock.patch("apps.orders.views.stripe.Webhook.construct_event", return_value=event), \
-                mock.patch("apps.orders.views._process_checkout_payment"), \
+                mock.patch("apps.orders.views.payment_verification.confirm_paid", return_value=Verdict(True, "OK")), \
                 override_settings(STRIPE_CHECKOUT_WEBHOOK_SECRET="whsec_x"):
             APIClient().post("/api/v1/checkout/webhook/", data="{}", content_type="application/json")
         method = PaymentMethod.objects.get()

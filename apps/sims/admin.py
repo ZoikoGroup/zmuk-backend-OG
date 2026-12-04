@@ -12,9 +12,9 @@ from django.urls import path, reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
-from . import credentials
+from . import credentials, supplier_switch
 from .csv_import import CsvImportError, import_sims
-from .models import Order, Sim, SimReservation
+from .models import Order, Sim, SimReservation, SupplierWriteSwitch, SupplierWriteSwitchChange
 
 
 class CsvImportForm(forms.Form):
@@ -300,4 +300,128 @@ class OrderAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         # Orders are only ever created by the checkout flow.
+        return False
+
+
+# ── Supplier write switch (CTO directive v1.3, U4/G4) ────────────────────
+
+class SupplierWriteSwitchForm(forms.ModelForm):
+    """ON/OFF plus a reason that must be written fresh for every change."""
+
+    change_reason = forms.CharField(
+        label="Reason for this change",
+        widget=forms.Textarea(attrs={"rows": 3, "cols": 80}),
+        min_length=supplier_switch.MIN_REASON_LENGTH,
+        help_text="Required. Who approved it and why, e.g. \"G1 live payment checks passed; "
+                  "approved by Head of Security\". Kept permanently in the history below.",
+    )
+    change_reference = forms.CharField(
+        label="Reference", required=False, max_length=100,
+        help_text="Optional: incident / ticket / approval reference, e.g. U4-INC-001.",
+    )
+
+    class Meta:
+        model = SupplierWriteSwitch
+        fields = ["enabled"]
+
+
+class SupplierWriteSwitchChangeInline(admin.TabularInline):
+    model = SupplierWriteSwitchChange
+    extra = 0
+    can_delete = False
+    fields = ("changed_at", "changed_by_name", "previous", "enabled", "reason", "reference")
+    readonly_fields = fields
+    ordering = ("-changed_at", "-pk")
+    verbose_name_plural = "History (permanent, cannot be edited)"
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.has_perm("sims.view_supplierwriteswitch") or             request.user.has_perm("sims.change_supplierwriteswitch")
+
+
+@admin.register(SupplierWriteSwitch)
+class SupplierWriteSwitchAdmin(admin.ModelAdmin):
+    """Turn Transatel changes for a journey ON or OFF — a recorded decision.
+
+    Only staff with the "Can change supplier write switch" permission (give it
+    to named Network Ops / Security people only) can switch. A reason is
+    required every time, and each change is kept in the history. Turning the
+    purchase switch ON releases the orders that were held while it was off;
+    each is still checked with Stripe before anything is sent.
+    """
+
+    form = SupplierWriteSwitchForm
+    list_display = ("journey", "state", "changed_by", "changed_at", "reference")
+    readonly_fields = ("journey", "reason", "reference", "changed_by", "changed_at", "held_orders")
+    fieldsets = (
+        (None, {
+            "description": (
+                "OFF (the default): nothing is sent to Transatel for this journey and paid orders wait as "
+                "'Held'. ON: activations are sent. Switching OFF stops new requests immediately; anything "
+                "already sent to Transatel is not undone."
+            ),
+            "fields": ("journey", "enabled", "change_reason", "change_reference"),
+        }),
+        ("Latest change", {"fields": ("reason", "reference", "changed_by", "changed_at", "held_orders")}),
+    )
+    inlines = [SupplierWriteSwitchChangeInline]
+
+    @admin.display(description="State")
+    def state(self, obj):
+        colour = "#15803d" if obj.enabled else "#b91c1c"
+        return format_html('<b style="color:{}">{}</b>', colour, "ON" if obj.enabled else "OFF")
+
+    @admin.display(description="Orders held now")
+    def held_orders(self, obj):
+        if obj is None or obj.journey != SupplierWriteSwitch.JOURNEY_PURCHASE:
+            return "-"
+        from apps.orders.sim_fulfilment import held_payments
+
+        return held_payments().count()
+
+    def has_add_permission(self, request):
+        return False  # one row per journey, created by migration
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        # Saved through set_switch so the change and its author are recorded.
+        switch = supplier_switch.set_switch(
+            obj.journey,
+            form.cleaned_data["enabled"],
+            reason=form.cleaned_data["change_reason"],
+            reference=form.cleaned_data.get("change_reference", ""),
+            user=request.user,
+        )
+        obj.refresh_from_db()
+        if switch.enabled and switch.journey == SupplierWriteSwitch.JOURNEY_PURCHASE:
+            from apps.orders.sim_fulfilment import release_held
+
+            released = release_held()
+            if released:
+                messages.info(request, f"{released} held order(s) released for activation.")
+
+
+@admin.register(SupplierWriteSwitchChange)
+class SupplierWriteSwitchChangeAdmin(admin.ModelAdmin):
+    """Read-only history of every switch change."""
+
+    list_display = ("changed_at", "switch", "previous", "enabled", "changed_by_name", "reference")
+    list_filter = ("switch", "enabled")
+    readonly_fields = ("switch", "previous", "enabled", "reason", "reference", "changed_by",
+                       "changed_by_name", "changed_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
         return False

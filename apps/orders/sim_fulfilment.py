@@ -13,14 +13,22 @@ involved.
 Progress is kept on the payment (`CheckoutPayment.sim_status`):
 
     pending ──► processing ──► done
-                    │
-                    ├──► failed         nothing was activated: retried by
-                    │                   `manage.py reconcile_sim_orders`, up to
-                    │                   MAX_ATTEMPTS, then left for the team
-                    └──► needs_review   unclear or partial result: a person
-                                        must check Transatel (never retried)
+       │            │
+       │            ├──► failed         nothing was activated: retried by
+       │            │                   `manage.py reconcile_sim_orders`, up to
+       │            │                   MAX_ATTEMPTS, then left for the team
+       │            └──► needs_review   unclear or partial result: a person
+       │                                must check Transatel (never retried)
+       └──► held   the purchase supplier-write switch is off: nothing is sent;
+                   continues by itself once the switch is turned on
 
 Rules that keep this safe:
+* (U4/G1) Right before activating, the payment is checked again with Stripe
+  (`payment_verification.verify`). A payment that no longer checks out —
+  refunded, disputed, wrong amount, not this order's — goes to needs_review
+  and nothing is activated. So editing an order's status by hand can never
+  activate an unpaid order.
+* (U4/G4) Nothing is sent while the purchase supplier-write switch is off.
 * Only payments marked `pending` by this code are ever touched. Payments made
   before it existed stay blank and are never activated automatically.
 * A row lock on the payment means the webhook, the confirm call and the
@@ -166,6 +174,35 @@ def dispatch(payment_pk: int) -> None:
     )
 
 
+def _is_due(payment: CheckoutPayment | None) -> bool:
+    """Paid, and waiting for (another) activation attempt."""
+    if payment is None or payment.status != CheckoutPayment.STATUS_PAID:
+        return False
+    if payment.sim_status in (CheckoutPayment.SIM_PENDING, CheckoutPayment.SIM_HELD):
+        return True
+    return payment.sim_status == CheckoutPayment.SIM_FAILED and payment.sim_attempts < MAX_ATTEMPTS
+
+
+def _hold(payment: CheckoutPayment) -> None:
+    """Supplier writes are off: park the order, sending nothing."""
+    CheckoutPayment.objects.filter(
+        pk=payment.pk, sim_status__in=[CheckoutPayment.SIM_PENDING, CheckoutPayment.SIM_HELD],
+    ).update(sim_status=CheckoutPayment.SIM_HELD, updated_at=timezone.now())
+    logger.info("SIM activation for %s held: purchase supplier writes are switched off", payment.order_ref)
+
+
+def _payment_refused(payment: CheckoutPayment, verdict) -> None:
+    """The payment no longer checks out with Stripe: a person must look."""
+    from .payment_verification import record_refusal
+
+    record_refusal(payment, verdict, "fulfilment")
+    payment.refresh_from_db()
+    payment.sim_status = CheckoutPayment.SIM_REVIEW
+    payment.sim_last_error = f"Payment check failed, nothing was activated. {verdict}"[:2000]
+    payment.save(update_fields=["sim_status", "sim_last_error", "updated_at"])
+    _alert(payment)
+
+
 def _claim(payment_pk: int):
     """Lock the payment and mark it processing. Returns it, or None to skip."""
     from apps.sims.models import Sim
@@ -173,13 +210,7 @@ def _claim(payment_pk: int):
     already_activated = None
     with transaction.atomic():
         payment = CheckoutPayment.objects.select_for_update().filter(pk=payment_pk).first()
-        if payment is None or payment.status != CheckoutPayment.STATUS_PAID:
-            return None
-        retryable = (
-            payment.sim_status == CheckoutPayment.SIM_FAILED
-            and payment.sim_attempts < MAX_ATTEMPTS
-        )
-        if payment.sim_status != CheckoutPayment.SIM_PENDING and not retryable:
+        if not _is_due(payment):
             return None
 
         if Sim.objects.filter(order_reference=payment.order_ref, inventory=Sim.Inventory.ACTIVATED).exists():
@@ -211,6 +242,8 @@ def _activate(payment: CheckoutPayment):
     result = place_sim_order(data, payload={"source": "checkout", **dict(data)})
     detail = "; ".join(str(e) for e in result.errors)
 
+    if result.blocked:  # switched off between the check and the order
+        return CheckoutPayment.SIM_HELD, result.blocked
     if result.not_configured:
         return CheckoutPayment.SIM_FAILED, result.not_configured
     if result.uncertain:
@@ -230,8 +263,30 @@ def _activate(payment: CheckoutPayment):
 def fulfil_payment(payment_pk: int) -> str:
     """Activate the SIMs for one paid checkout. Safe to call more than once.
 
-    Returns the resulting sim_status, or "skipped" if there was nothing to do.
+    Returns the resulting sim_status, "skipped" if there was nothing to do,
+    or "deferred" if Stripe could not be asked (tried again later).
     """
+    from apps.sims import supplier_switch
+
+    from . import payment_verification
+
+    payment = CheckoutPayment.objects.filter(pk=payment_pk).first()
+    if not _is_due(payment):
+        return "skipped"
+
+    if not supplier_switch.writes_allowed(supplier_switch.PURCHASE):
+        _hold(payment)
+        return CheckoutPayment.SIM_HELD
+
+    try:
+        verdict = payment_verification.verify(payment)
+    except payment_verification.StripeUnavailable as exc:
+        logger.warning("SIM fulfilment for %s deferred: Stripe unavailable (%s)", payment.order_ref, exc)
+        return "deferred"
+    if not verdict.ok:
+        _payment_refused(payment, verdict)
+        return CheckoutPayment.SIM_REVIEW
+
     payment = _claim(payment_pk)
     if payment is None:
         return "skipped"
@@ -245,8 +300,15 @@ def fulfil_payment(payment_pk: int) -> str:
 
     payment.sim_status = outcome
     payment.sim_last_error = (detail or "")[:2000]
-    payment.save(update_fields=["sim_status", "sim_last_error", "updated_at"])
+    update_fields = ["sim_status", "sim_last_error", "updated_at"]
+    if outcome == CheckoutPayment.SIM_HELD:
+        # Nothing was sent, so this was not a real attempt.
+        payment.sim_attempts = max(0, payment.sim_attempts - 1)
+        update_fields.append("sim_attempts")
+    payment.save(update_fields=update_fields)
 
+    if outcome == CheckoutPayment.SIM_HELD:
+        return outcome
     if outcome == CheckoutPayment.SIM_DONE:
         _mark_cart_orders_completed(payment)
         logger.info("SIMs activated for %s", payment.order_ref)
@@ -293,11 +355,30 @@ def _alert(payment: CheckoutPayment) -> None:
 
 # ── Scheduled clean-up (manage.py reconcile_sim_orders) ──────────────────
 
+def held_payments():
+    return CheckoutPayment.objects.filter(
+        status=CheckoutPayment.STATUS_PAID, sim_status=CheckoutPayment.SIM_HELD,
+    )
+
+
+def release_held() -> int:
+    """Start every held order (called when the purchase switch is turned on).
+    Each one is still checked again with Stripe before anything is sent."""
+    count = 0
+    for pk in held_payments().values_list("pk", flat=True):
+        dispatch(pk)
+        count += 1
+    return count
+
+
 def due_payments(now=None):
     """What the reconcile job should act on: (to_run, stale)."""
+    from apps.sims import supplier_switch
+
     now = now or timezone.now()
     paid = CheckoutPayment.objects.filter(status=CheckoutPayment.STATUS_PAID)
-    to_run = list(
+    held = list(held_payments()) if supplier_switch.writes_allowed(supplier_switch.PURCHASE) else []
+    to_run = held + list(
         paid.filter(sim_status=CheckoutPayment.SIM_PENDING, updated_at__lte=now - PENDING_GRACE)
     ) + list(
         paid.filter(
