@@ -16,6 +16,7 @@ Public entry point:
 from .config import TransatelConfig, get_config
 from .service import TransatelService, get_service
 from .exceptions import (
+    SupplierWritesBlocked,
     TransatelError,
     TransatelAuthError,
     TransatelAPIError,
@@ -27,6 +28,7 @@ __all__ = [
     "get_config",
     "TransatelService",
     "get_service",
+    "SupplierWritesBlocked",
     "TransatelError",
     "TransatelAuthError",
     "TransatelAPIError",

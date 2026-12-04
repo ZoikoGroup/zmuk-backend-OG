@@ -217,7 +217,7 @@ def _fulfil_locked(order: AddLineOrder) -> AddLineOrder:
                 logger.warning("Activation held for %s: ADD_LINE_SUPPLIER_WRITES_ENABLED is off",
                                order.order_reference)
                 return order
-            service = get_service()
+            service = get_service(purpose="add_line")
             if sim.inventory == Sim.Inventory.ACTIVATED:
                 # Already sent on an earlier attempt: only check where it got to.
                 subscriber = service.get_subscriber_by_serial(sim.serial_number or sim.iccid) or {}

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import BqOrder, CheckoutPayment
+from .models import BqOrder, CheckoutPayment, StripeWebhookEvent
 from django.utils.html import format_html
 import json
 
@@ -60,9 +60,14 @@ class CheckoutPaymentAdmin(admin.ModelAdmin):
     list_filter = ("status", "processed", "sim_status", "created_at")
     search_fields = ("order_ref", "email", "stripe_payment_intent_id")
     ordering = ("-created_at",)
+    # Payment fields are read-only (CTO directive v1.3, U4/G1): an order is
+    # marked paid only after its pinned Stripe payment has been checked, never
+    # by editing it here. SIM activation re-checks the payment with Stripe too.
     readonly_fields = (
         "order_ref", "stripe_payment_intent_id", "created_at",
         "updated_at", "formatted_payload",
+        "amount_pence", "currency", "status", "processed",
+        "payment_verified_at", "payment_check_error",
         "sim_attempts", "sim_attempted_at", "sim_last_error",
     )
 
@@ -74,11 +79,19 @@ class CheckoutPaymentAdmin(admin.ModelAdmin):
                 "created_at", "updated_at",
             ),
         }),
+        ("Payment check (Stripe)", {
+            "description": (
+                "Set only by the server after asking Stripe about this order's own payment. "
+                "A refusal reason here means the order was NOT marked paid."
+            ),
+            "fields": ("payment_verified_at", "payment_check_error"),
+        }),
         ("SIM activation (Transatel)", {
             "description": (
                 "Set by the server after payment. If an alert says the order needs review: "
                 "check Transatel first, then set Sim status to 'Handled manually' "
-                "(fixed by hand) or 'Pending' (let the server try again)."
+                "(fixed by hand) or 'Pending' (let the server try again). "
+                "'Held' means the supplier write switch is off: it continues by itself once the switch is on."
             ),
             "fields": ("sim_status", "sim_attempts", "sim_attempted_at", "sim_last_error"),
         }),
@@ -111,3 +124,21 @@ class CheckoutPaymentAdmin(admin.ModelAdmin):
             pretty
         )
     formatted_payload.short_description = "Cart/Billing JSON"
+
+@admin.register(StripeWebhookEvent)
+class StripeWebhookEventAdmin(admin.ModelAdmin):
+    """Read-only log of Stripe checkout events already handled (replays are ignored)."""
+
+    list_display = ("event_id", "event_type", "order_ref", "received_at")
+    list_filter = ("event_type",)
+    search_fields = ("event_id", "order_ref")
+    readonly_fields = ("event_id", "event_type", "order_ref", "received_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

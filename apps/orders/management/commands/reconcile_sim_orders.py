@@ -8,7 +8,10 @@ Normally the SIMs are activated right after payment
 * failed     — nothing was activated last time (e.g. no stock, Transatel
                down): try again, up to MAX_ATTEMPTS, a few minutes apart;
 * processing — started but never finished: marked "needs review" and the team
-               is emailed, because a SIM may or may not have been activated.
+               is emailed, because a SIM may or may not have been activated;
+* held       — paid while the purchase supplier-write switch was off: run once
+               the switch is on (U4/G4). Every run re-checks the payment with
+               Stripe first (U4/G1).
 
 Only payments the new code marked are touched; older orders are never
 activated automatically. Safe to run as often as you like — schedule it every

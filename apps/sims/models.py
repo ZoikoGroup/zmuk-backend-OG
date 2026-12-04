@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 
 
@@ -232,3 +233,66 @@ class SimReservation(models.Model):
 
     def __str__(self):
         return f"hold {self.sim_id} · {self.cart_key} · until {self.expires_at:%Y-%m-%d %H:%M}"
+
+class SupplierWriteSwitch(models.Model):
+    """The master switch for changes sent to Transatel, one row per journey
+    (CTO directive v1.3, U4/G4).
+
+    Every Transatel method that changes something (activate, modify,
+    contact-info, port-in) checks this before sending. It FAILS CLOSED: no
+    row, a row switched off, or any error reading it all mean "off". Turning
+    it on is a recorded decision — who, when and why — made in Django admin by
+    staff holding the change permission; each change is kept in
+    `SupplierWriteSwitchChange`. It only stops NEW requests: anything
+    Transatel already received keeps being reconciled.
+    """
+
+    JOURNEY_PURCHASE = "purchase"
+    JOURNEY_CHOICES = [
+        (JOURNEY_PURCHASE, "Website purchases (new SIM activation)"),
+    ]
+
+    journey = models.CharField(max_length=32, choices=JOURNEY_CHOICES, unique=True)
+    enabled = models.BooleanField(
+        "On", default=False,
+        help_text="On: new SIM activations are sent to Transatel. Off: they are held, nothing is sent.",
+    )
+    # Details of the latest change; the full history is in SupplierWriteSwitchChange.
+    reason = models.TextField(blank=True, default="")
+    reference = models.CharField(max_length=100, blank=True, default="")
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    changed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "Supplier write switch"
+        verbose_name_plural = "Supplier write switches"
+
+    def __str__(self):
+        return f"{self.get_journey_display()}: {'ON' if self.enabled else 'OFF'}"
+
+
+class SupplierWriteSwitchChange(models.Model):
+    """One change of a supplier write switch. Append-only: never edited or deleted."""
+
+    switch = models.ForeignKey(SupplierWriteSwitch, on_delete=models.PROTECT, related_name="changes")
+    previous = models.BooleanField("Was on")
+    enabled = models.BooleanField("Now on")
+    reason = models.TextField()
+    reference = models.CharField(max_length=100, blank=True, default="")
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # Kept as text too, so the record survives the staff account being removed.
+    changed_by_name = models.CharField(max_length=150, blank=True, default="")
+    changed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-changed_at", "-pk"]
+        verbose_name = "Supplier write switch change"
+        verbose_name_plural = "Supplier write switch changes"
+
+    def __str__(self):
+        state = lambda on: "ON" if on else "OFF"  # noqa: E731
+        return f"{state(self.previous)} → {state(self.enabled)} by {self.changed_by_name or 'system'}"

@@ -15,8 +15,8 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from rest_framework import status
 from .serializers import BqOrderSerializer
-from .models import BqOrder, CheckoutPayment
-from . import sim_fulfilment
+from .models import BqOrder, CheckoutPayment, StripeWebhookEvent
+from . import payment_verification, sim_fulfilment
 from .pricing import CheckoutError, money, price_cart
 from apps.coupons.models import Coupon, CouponUsage
 from apps.payment_methods import services as payment_methods
@@ -346,69 +346,42 @@ class CheckoutOrderStatusView(APIView):
 
 
 class ConfirmCheckoutView(APIView):
-    """POST /api/v1/checkout/confirm/
+    """POST /api/v1/checkout/confirm/  — READ-ONLY (CTO directive v1.3, U4/G1)
 
-    Called by the browser after Stripe payment succeeds.
-    Retrieves the PaymentIntent from Stripe directly to verify payment,
-    then marks the order as paid and processes it.
-    No webhook needed — works without Stripe CLI.
+    The checkout page calls this after Stripe payment. It used to mark the
+    order paid on the browser's word (any succeeded PaymentIntent was
+    accepted, even one paying another order). It now only REPORTS the order's
+    state: the order becomes paid when the signed Stripe webhook (or the
+    safety job) has checked the order's own pinned payment with Stripe —
+    see `payment_verification`.
 
-    Request: { order_ref, payment_intent_id }
+    Request: { order_ref, payment_intent_id? }  (payment_intent_id is ignored)
+    Response keeps its old shape so the current page works unchanged:
+        { success, order_ref, processed, status }
+    `processed` turns true once the webhook has handled the payment; the page
+    can keep polling GET checkout/order-status/<order_ref>/ until then.
     """
     permission_classes = [AllowAny]
 
     def post(self, request):
         order_ref = (request.data.get("order_ref") or "").strip()
-        pi_id = (request.data.get("payment_intent_id") or "").strip()
-
-        if not order_ref or not pi_id:
-            return Response({"success": False, "message": "order_ref and payment_intent_id are required."}, status=400)
+        if not order_ref:
+            return Response({"success": False, "message": "order_ref is required."}, status=400)
 
         payment = CheckoutPayment.objects.filter(order_ref=order_ref).first()
         if not payment:
             return Response({"success": False, "message": "Order not found."}, status=404)
 
-        if payment.processed:
-            return Response({"success": True, "order_ref": payment.order_ref, "processed": True})
-
-        key = getattr(settings, "STRIPE_SECRET_KEY", "") or ""
-        if not key:
-            return Response({"success": False, "message": "Payment service not configured."}, status=503)
-
-        stripe.api_key = key
-
-        try:
-            intent = stripe.PaymentIntent.retrieve(pi_id)
-        except Exception as exc:
-            logger.exception("Could not retrieve PaymentIntent %s for %s", pi_id, order_ref)
-            return Response({"success": False, "message": f"Could not verify payment: {exc}"}, status=502)
-
-        if intent.status != "succeeded":
+        if payment.status == CheckoutPayment.STATUS_FAILED:
             return Response({
-                "success": False,
-                "message": f"Payment not completed (status: {intent.status}).",
-            }, status=402)
-
-        # Only this order's own PaymentIntent may save a card ("save this card").
-        save_card_intent = pi_id == payment.stripe_payment_intent_id
-
-        if payment.status != CheckoutPayment.STATUS_PAID:
-            payment.status = CheckoutPayment.STATUS_PAID
-            payment.stripe_payment_intent_id = pi_id
-            payment.save(update_fields=["status", "stripe_payment_intent_id"])
-
-        try:
-            _process_checkout_payment(payment)
-        except Exception:
-            logger.exception("Failed to process checkout order %s", order_ref)
-
-        if save_card_intent:
-            payment_methods.save_from_payment_safely(intent)
-
+                "success": False, "order_ref": payment.order_ref, "processed": payment.processed,
+                "status": payment.status, "message": "Payment not completed.",
+            })
         return Response({
             "success": True,
             "order_ref": payment.order_ref,
             "processed": payment.processed,
+            "status": payment.status,
         })
 
 def _record_coupon_usage(payment: CheckoutPayment):
@@ -428,9 +401,10 @@ def _process_checkout_payment(payment: CheckoutPayment):
     """Split the paid cart into SIM orders + BqOrders, send the receipt, and
     start activating the SIMs on Transatel (apps/orders/sim_fulfilment.py).
 
-    Idempotent and race-safe: the webhook and the page's confirm call often
-    land at the same moment, so the payment row is locked and only the first
-    caller creates the order rows, sends the emails and starts the SIMs.
+    Called only after `payment_verification.confirm_paid` has checked the
+    payment with Stripe. Idempotent and race-safe: the webhook and the safety
+    job can land at the same moment, so the payment row is locked and only the
+    first caller creates the order rows, sends the emails and starts the SIMs.
     `payment` is refreshed from the database before returning.
     """
     if payment.processed:
@@ -494,10 +468,12 @@ def _process_checkout_payment(payment: CheckoutPayment):
 def checkout_webhook(request):
     """POST /api/v1/checkout/webhook/
 
-    Source of truth for 'paid' on the main checkout flow. On
-    payment_intent.succeeded, marks the CheckoutPayment paid and creates the
-    real order rows — independent of whether the browser's own order-save
-    call succeeded.
+    Source of truth for 'paid' on the main checkout flow (CTO directive v1.3,
+    U4/G1). Signature-verified; each event id is handled once. On
+    payment_intent.succeeded for the order's OWN pinned payment, Stripe is
+    asked again and the payment checked (`payment_verification.confirm_paid`)
+    before the order is marked paid and its order rows created. If Stripe
+    can't be asked, 503 makes Stripe retry later.
     """
     if request.method != "POST":
         return HttpResponse(status=405)
@@ -523,35 +499,41 @@ def checkout_webhook(request):
 
     event = to_plain(event)  # stripe>=15 objects are not dicts: .get() would raise
     etype = event["type"]
+    event_id = event.get("id") or ""
 
-    if etype == "payment_intent.succeeded":
+    # A replayed or duplicated delivery does nothing (U4/G1).
+    if event_id and StripeWebhookEvent.objects.filter(event_id=event_id).exists():
+        return JsonResponse({"received": True, "duplicate": True})
+
+    ref = ""
+    if etype in ("payment_intent.succeeded", "payment_intent.payment_failed"):
         intent = event["data"]["object"]
-        ref = (intent.get("metadata") or {}).get("order_ref")
-        if not ref:
-            return JsonResponse({"received": True, "ignored": "no order_ref"})
+        ref = (intent.get("metadata") or {}).get("order_ref") or ""
+        payment = CheckoutPayment.objects.filter(order_ref=ref).first() if ref else None
 
-        payment = CheckoutPayment.objects.filter(order_ref=ref).first()
-        if payment:
-            if payment.status != CheckoutPayment.STATUS_PAID:
-                payment.status = CheckoutPayment.STATUS_PAID
-                payment.save(update_fields=["status"])
-            # _process_checkout_payment is idempotent (no-op once processed), so retrying
-            # here also rescues an order the browser-confirm call marked paid but then
-            # failed to process.
-            if not payment.processed:
-                try:
-                    _process_checkout_payment(payment)
-                except Exception:
-                    logger.exception("Failed to process checkout order for %s — will need manual review", ref)
-            # "Save this card" ticked at checkout: no-op for any other payment.
-            payment_methods.save_from_payment_safely(intent)
+        if payment is not None and payment.stripe_payment_intent_id != intent.get("id"):
+            # A payment that isn't the one pinned to this order never touches it.
+            logger.warning("Checkout webhook: payment for %s is not the order's pinned payment; ignored", ref)
+            payment = None
 
-    elif etype == "payment_intent.payment_failed":
-        intent = event["data"]["object"]
-        ref = (intent.get("metadata") or {}).get("order_ref")
-        payment = CheckoutPayment.objects.filter(order_ref=ref).first()
-        if payment and payment.status == CheckoutPayment.STATUS_PENDING:
+        if payment is not None and etype == "payment_intent.succeeded":
+            # The event is only a prompt: Stripe is asked again about the pinned
+            # payment and every check applied (payment_verification).
+            try:
+                verdict = payment_verification.confirm_paid(payment.pk, source="webhook")
+            except payment_verification.StripeUnavailable:
+                logger.warning("Checkout webhook for %s: Stripe unavailable, asking Stripe to retry", ref)
+                return HttpResponse("Payment check unavailable, retry later", status=503)
+            if verdict.ok:
+                # "Save this card" ticked at checkout: no-op for any other payment.
+                payment_methods.save_from_payment_safely(intent)
+
+        elif payment is not None and payment.status == CheckoutPayment.STATUS_PENDING:
             payment.status = CheckoutPayment.STATUS_FAILED
-            payment.save(update_fields=["status"])
+            payment.save(update_fields=["status", "updated_at"])
 
+    if event_id:
+        StripeWebhookEvent.objects.get_or_create(
+            event_id=event_id, defaults={"event_type": etype[:100], "order_ref": ref[:24]},
+        )
     return JsonResponse({"received": True})

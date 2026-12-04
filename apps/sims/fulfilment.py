@@ -20,7 +20,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from . import reservations
+from . import reservations, supplier_switch
 from .esim import deliver_qr
 from .models import Order
 from .psim import deliver_details
@@ -33,12 +33,15 @@ logger = logging.getLogger("apps.sims")
 
 @dataclass
 class SimOrderResult:
-    order: Order
+    order: Order | None
     order_reference: str
     assigned: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     # Set when Transatel isn't configured: nothing was reserved or activated.
     not_configured: str = ""
+    # Set when the purchase supplier-write switch is off: nothing was saved,
+    # reserved or sent (CTO directive v1.3, U4/G4).
+    blocked: str = ""
     # ICCIDs whose activation call failed without a clear answer (no response,
     # timeout, or a 5xx). Transatel may still have activated them, so callers
     # must not retry automatically.
@@ -53,6 +56,14 @@ def place_sim_order(data: dict, payload=None) -> SimOrderResult:
     """
     order_reference = data.get("order_reference") or f"ZK-{int(time.time())}"
     country_code = data.get("country_code") or ""
+
+    # Checked first, so a switched-off gate leaves no order row and no held
+    # stock behind. The Transatel service checks again on every write.
+    if not supplier_switch.writes_allowed(supplier_switch.PURCHASE):
+        return SimOrderResult(
+            None, order_reference,
+            blocked="SIM activations are switched off (supplier write switch). Nothing was reserved or sent.",
+        )
 
     # Build the contact-info block once for the whole order (billing address).
     subscriber_info = build_subscriber_info(data)

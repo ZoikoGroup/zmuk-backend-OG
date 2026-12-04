@@ -76,9 +76,12 @@ class Base(TestCase):
 
     def setUp(self):
         cache.clear()
+        # A fresh PaymentIntent per checkout, like Stripe: one payment may pay
+        # for one order only (U4/G1 uniqueness rule).
+        counter = iter(range(1, 10_000))
         patcher = mock.patch(
             "apps.orders.views.stripe.PaymentIntent.create",
-            return_value=SimpleNamespace(id="pi_123", client_secret="cs_123"),
+            side_effect=lambda **kwargs: SimpleNamespace(id=f"pi_{next(counter)}", client_secret="cs_123"),
         )
         self.stripe_create = patcher.start()
         self.addCleanup(patcher.stop)

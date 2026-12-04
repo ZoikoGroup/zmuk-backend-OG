@@ -82,10 +82,28 @@ def _iso_alpha2(value: str, default: str = "GB") -> str:
 
 
 class TransatelService:
+    """Transatel subscriber operations.
+
+    `purpose` says which journey the service works for. Every method that
+    changes something at Transatel (activate, modify, contact-info, port-in)
+    first asks the central supplier-write gate (`apps.sims.supplier_switch`)
+    whether that journey may write; if not, `SupplierWritesBlocked` is raised
+    and nothing is sent. Reads are never gated. The default purpose is a
+    website purchase, so a caller that does not say otherwise is held to the
+    purchase switch (fail closed).
+    """
+
     def __init__(self, client: APIClient | None = None,
-                 config: TransatelConfig | None = None):
+                 config: TransatelConfig | None = None,
+                 purpose: str = "purchase"):
         self.config = config or get_config()
         self.client = client or APIClient(config=self.config)
+        self.purpose = purpose
+
+    def _require_write(self, action: str) -> None:
+        from apps.sims import supplier_switch
+
+        supplier_switch.require_writes(self.purpose, action)
 
     # ── Lookup ────────────────────────────────────────────────────────────
 
@@ -152,6 +170,7 @@ class TransatelService:
     def activate_subscriber(self, serial_number, package_code, order_reference,
                             country_code=None) -> dict:
         """Activate a SIM and add the plan package in one call."""
+        self._require_write("activate")
         endpoint = (
             _SUBSCRIBER_BASE + quote(str(serial_number), safe="") + "/activate"
         )
@@ -163,6 +182,7 @@ class TransatelService:
     def modify_subscriber_add_package(self, serial_number, package_code,
                                       order_reference, country_code=None) -> dict:
         """Add a package to an already-activated SIM (activate fallback)."""
+        self._require_write("modify")
         endpoint = (
             _SUBSCRIBER_BASE + quote(str(serial_number), safe="") + "/modify"
         )
@@ -215,6 +235,7 @@ class TransatelService:
         (e.g. "GBR"), which is different from the alpha-2 country of residence
         sent on activation.
         """
+        self._require_write("contact-info")
         endpoint = (
             _SUBSCRIBER_BASE + quote(str(serial_number), safe="") + "/contact-info"
         )
@@ -251,6 +272,7 @@ class TransatelService:
         arrives later as portability events. ``wished_date`` is an ISO date;
         without it Transatel switches on network attach.
         """
+        self._require_write("port-in")
         endpoint = (
             _PORTABILITY_UK_BASE + quote(str(serial_number), safe="") + "/request"
         )
@@ -459,5 +481,6 @@ def build_subscriber_info(order: dict) -> dict:
     }
 
 
-def get_service() -> TransatelService:
-    return TransatelService()
+def get_service(purpose: str = "purchase") -> TransatelService:
+    """The Transatel service for one journey (see `TransatelService`)."""
+    return TransatelService(purpose=purpose)
