@@ -188,8 +188,9 @@ def notify_team_of_line_limit_hold(order_ref, reason):
             "",
             "Contact the customer and agree a resolution: an approved exception (Add line > Line cap overrides), "
             "or a refund. After an approved exception, set the order's 'Sim status' back to Pending in admin; "
-            "the limit is checked again before anything is activated. After a refund, set it to Handled manually "
-            "and release the order's slots (Add line > Capacity holds > search the order reference).",
+            "the limit is checked again before anything is activated. After a full refund, Finance starts a "
+            "release (Orders > Line slot releases (refunds) > Add) and a different person in Operations "
+            "completes it once Transatel shows nothing was provisioned. Leave the 'Sim status' as it is.",
             "Find the order in Django admin: Orders > Checkout payments > search the order reference.",
             "This is an automatic notification from the Zoiko Mobile backend.",
         ],
@@ -217,6 +218,47 @@ def notify_team_of_over_limit_account(account_id, occupied, limit):
             "This is an automatic notification from the Zoiko Mobile backend.",
         ],
         f"account {account_id}",
+    )
+
+
+def notify_team_of_repeated_line_limit_refusals(account_id, refusals, hours):
+    """Email the team that one account was refused a new line unusually often
+    (CTO V1.4 §6.2: ordinary refusals are only audited). Never raises."""
+    return _send_ops_alert(
+        f"REVIEW: account {_clean(account_id)} refused a new line {_clean(refusals)} times in {_clean(hours)}h",
+        [
+            "An account at its line limit has repeatedly tried to add more mobile lines. Each attempt was refused "
+            "and nothing was bought or changed. This is sent once per period, not for every refusal.",
+            "",
+            f"Account ID: {_clean(account_id)}",
+            f"Refusals in the last {_clean(hours)} hours: {_clean(refusals)}",
+            "",
+            "Operations/Security: check whether this is a customer who needs help (e.g. an exception under "
+            "Add line > Line cap overrides) or unusual/automated activity.",
+            "Find the attempts in Django admin: Add line > Line events > kind \"line_limit_refused\".",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        f"account {account_id}",
+    )
+
+
+def notify_team_of_slot_release_escalated(order_ref, note):
+    """Email the team that a refunded order's line-slot release was escalated
+    (CTO V1.4 §04: if uncertain, keep the hold and escalate). Never raises."""
+    return _send_ops_alert(
+        f"ACTION NEEDED: line slot release for {_clean(order_ref)} escalated",
+        [
+            "Finance or Operations could not confirm that a refunded website order is safe to close, so its "
+            "line slots are still held and nothing was changed.",
+            "",
+            f"Order reference: {_clean(order_ref)}",
+            f"Reason given: {_clean(note)}",
+            "",
+            "Review the order with Finance and Network Operations. Once the case is clear, Finance can start a "
+            "new release (Orders > Line slot releases (refunds) > Add).",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        order_ref,
     )
 
 

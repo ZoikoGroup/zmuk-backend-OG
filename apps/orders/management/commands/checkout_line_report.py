@@ -45,6 +45,9 @@ class Command(BaseCommand):
         summary.write(f"\n{len(report.rows)} row(s)\n")
         for category in reconciliation.CATEGORIES:
             summary.write(f"  {category:<26} {report.by_category.get(category, 0)}\n")
+        summary.write("By ownership (CTO V1.4 §05; only VERIFIED_ACCOUNT_OWNED may count towards a limit):\n")
+        for ownership in reconciliation.OWNERSHIP_CLASSES:
+            summary.write(f"  {ownership:<26} {report.by_ownership.get(ownership, 0)}\n")
         summary.write("By source:\n")
         for source, count in sorted(report.by_source.items()):
             summary.write(f"  {source:<26} {count}\n")

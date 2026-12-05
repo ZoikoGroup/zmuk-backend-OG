@@ -41,26 +41,18 @@ class LineAdmin(admin.ModelAdmin):
 
 
 @admin.register(CapacityHold)
-class CapacityHoldAdmin(admin.ModelAdmin):
+class CapacityHoldAdmin(ReadOnlyAdmin):
+    """View only. Slots are given back by the server (verified cancellation,
+    expiry) or, after a refund, by the two-person release under
+    Orders > Line slot releases (refunds) — never by editing a hold here
+    (CTO Addendum V1.4 §6.3)."""
+
     list_display = (
         "uuid", "owner", "status", "checkout_reference", "expires_at", "release_reason", "created_at",
     )
     list_filter = ("status",)
     search_fields = ("owner__email", "owner__username", "checkout_reference")
     raw_id_fields = ("owner", "consumed_by")
-    actions = ("release_selected",)
-
-    @admin.action(description="Release selected held slots (only after a refund or verified cancellation)")
-    def release_selected(self, request, queryset):
-        from django.utils import timezone
-
-        count = queryset.filter(status=CapacityHold.Status.HELD).update(
-            status=CapacityHold.Status.RELEASED,
-            release_reason=f"released by {request.user.get_username()}"[:64],
-            updated_at=timezone.now(),
-        )
-        self.message_user(request, f"Released {count} slot(s).")
-    readonly_fields = ("uuid", "created_at", "updated_at")
 
 
 @admin.register(LineCapOverride)

@@ -704,11 +704,25 @@ MAIN_CHECKOUT_LINE_CAP_ENABLED = os.getenv("MAIN_CHECKOUT_LINE_CAP_ENABLED", "Fa
 MAIN_CHECKOUT_LINE_CAP_USER_IDS = os.getenv("MAIN_CHECKOUT_LINE_CAP_USER_IDS", "")
 # Guest checkout rules (same addendum, section 03). Guests can't be checked
 # against an account, so: a basket guard of at most N SIM lines per guest
-# order, and (separately switched) eSIM only for logged-in buyers. Both off by
-# default; the eSIM rule changes what guests can buy today.
+# order (off by default), and eSIM only for logged-in buyers (ON by default,
+# see MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN below).
 MAIN_CHECKOUT_GUEST_LIMIT_ENABLED = os.getenv("MAIN_CHECKOUT_GUEST_LIMIT_ENABLED", "False") == "True"
 MAIN_CHECKOUT_GUEST_MAX_LINES = int(os.getenv("MAIN_CHECKOUT_GUEST_MAX_LINES", "5"))
-MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN = os.getenv("MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN", "False") == "True"
+# Line-limit refusals (CTO V1.4 §6.2): each refusal is only audited; an
+# account refused LINE_LIMIT_REFUSAL_ALERT_COUNT times within
+# LINE_LIMIT_REFUSAL_ALERT_HOURS is escalated to Operations once per window
+# (0 = never escalate).
+LINE_LIMIT_REFUSAL_ALERT_COUNT = int(os.getenv("LINE_LIMIT_REFUSAL_ALERT_COUNT", "5"))
+LINE_LIMIT_REFUSAL_ALERT_HOURS = int(os.getenv("LINE_LIMIT_REFUSAL_ALERT_HOURS", "24"))
+
+# eSIM needs a verified account (CTO Addendum V1.4 §6.1). FAILS CLOSED: the
+# rule is ON unless this is explicitly one of false/0/off/no. Missing, empty
+# or unrecognised values (e.g. a typo) keep guests from buying an eSIM.
+def _off_only_if_explicit(name):
+    return (os.getenv(name) or "").strip().lower() not in ("false", "0", "off", "no")
+
+
+MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN = _off_only_if_explicit("MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN")
 
 # UK consumer prices include VAT at this rate (company VAT policy, confirmed by
 # the CTO). Automatic ledger records use it as proof of the VAT part.

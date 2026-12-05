@@ -17,7 +17,7 @@ from django.utils import timezone
 
 from apps.add_line.models import CapacityHold, Line, LineCapOverride, LineEvent
 from apps.add_line.services import capacity
-from apps.orders import line_cap, sim_fulfilment
+from apps.orders import line_cap, payment_verification, sim_fulfilment
 from apps.orders.models import CheckoutPayment
 from apps.orders.test_sim_fulfilment import Base as FulfilBase
 from apps.orders.test_sim_fulfilment import add_stock, paid_payment
@@ -185,7 +185,7 @@ class OtherOpenCheckoutTests(CapBase):
         _, cancel = self.patch_stripe("requires_payment_method")
         res = self.post(self.basket(1), login=True)
         self.assertEqual(res.status_code, 200, res.content)
-        cancel.assert_called_once_with("pi_123")
+        cancel.assert_called_once_with(self.first.stripe_payment_intent_id)
         self.first.refresh_from_db()
         self.assertEqual(self.first.status, CheckoutPayment.STATUS_FAILED)
         self.assertEqual(self.held().count(), 1)  # only the new checkout's slot
@@ -340,19 +340,76 @@ class AfterPaymentTests(FulfilBase):
         self.assertEqual((usage.lines, usage.holds), (2, 0))
         self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 0)
 
-    def webhook(self, etype, payment):
-        event = {"type": etype, "data": {"object": {"id": "pi_test", "metadata": {"order_ref": payment.order_ref}}}}
+    def webhook(self, etype, payment, event_id=""):
+        # The order's own pinned payment: any other intent is ignored (U4/G1).
+        intent_id = payment.stripe_payment_intent_id
+        event = {"id": event_id, "type": etype,
+                 "data": {"object": {"id": intent_id, "metadata": {"order_ref": payment.order_ref}}}}
         with mock.patch("apps.orders.views.stripe.Webhook.construct_event", return_value=event):
             return self.client.post("/api/v1/checkout/webhook/", data=b"{}", content_type="application/json",
                                     HTTP_STRIPE_SIGNATURE="t=1,v1=x")
 
+    def stripe_says(self, status=None, error=None):
+        """Stripe's own answer about the pinned payment (CTO V1.4 §04)."""
+        def answer(intent_id):
+            if error:
+                raise payment_verification.StripeUnavailable(str(error))
+            return {"id": intent_id, "status": status}
+
+        patcher = mock.patch("apps.orders.payment_verification.retrieve_intent", side_effect=answer)
+        retrieve = patcher.start()
+        self.addCleanup(patcher.stop)
+        return retrieve
+
     def test_cancelled_payment_gives_the_slots_back(self):
         payment = self.reserved_payment(quantity=2, status=CheckoutPayment.STATUS_PENDING)
+        retrieve = self.stripe_says("canceled")
         self.assertEqual(self.webhook("payment_intent.canceled", payment).status_code, 200)
+        retrieve.assert_called_once()  # Stripe was asked, not just the event trusted
         payment.refresh_from_db()
         self.assertEqual(payment.status, CheckoutPayment.STATUS_FAILED)
         self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 0)
         self.assertEqual(set(CapacityHold.objects.values_list("release_reason", flat=True)), {"payment_cancelled"})
+
+    def test_cancel_event_not_confirmed_by_stripe_keeps_the_slots(self):
+        payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
+        self.stripe_says("requires_payment_method")  # still payable
+        self.assertEqual(self.webhook("payment_intent.canceled", payment).status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, CheckoutPayment.STATUS_PENDING)
+        self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 1)
+
+    def test_stripe_unreachable_asks_stripe_to_retry_and_keeps_the_slots(self):
+        payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
+        self.stripe_says(error=RuntimeError("timeout"))
+        res = self.webhook("payment_intent.canceled", payment, event_id="evt_1")
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 1)
+        # The event wasn't marked handled, so Stripe's retry is processed.
+        self.stripe_says("canceled")
+        self.assertEqual(self.webhook("payment_intent.canceled", payment, event_id="evt_1").status_code, 200)
+        self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 0)
+
+    def test_duplicate_cancel_event_does_nothing_more(self):
+        payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
+        retrieve = self.stripe_says("canceled")
+        self.webhook("payment_intent.canceled", payment, event_id="evt_2")
+        res = self.webhook("payment_intent.canceled", payment, event_id="evt_2")
+        self.assertTrue(res.json().get("duplicate"))
+        self.assertEqual(retrieve.call_count, 1)
+
+    def test_release_rechecks_under_the_order_lock(self):
+        """If the order became paid after Stripe was asked, nothing is released."""
+        payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
+        CheckoutPayment.objects.filter(pk=payment.pk).update(status=CheckoutPayment.STATUS_PAID)
+        self.assertEqual(line_cap._release_unpaid(payment.pk, "payment_cancelled"), 0)
+        self.assertEqual(capacity.checkout_holds(payment.order_ref).count(), 1)
+
+    def test_release_refuses_a_processed_or_verified_order(self):
+        for field, value in (("processed", True), ("payment_verified_at", timezone.now())):
+            payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
+            CheckoutPayment.objects.filter(pk=payment.pk).update(**{field: value})
+            self.assertEqual(line_cap._release_unpaid(payment.pk, "payment_cancelled"), 0, field)
 
     def test_failed_attempt_keeps_the_slots(self):
         payment = self.reserved_payment(status=CheckoutPayment.STATUS_PENDING)
@@ -361,7 +418,9 @@ class AfterPaymentTests(FulfilBase):
 
     def test_cancel_event_never_touches_a_paid_order(self):
         payment = self.process(self.reserved_payment())
+        retrieve = self.stripe_says("canceled")
         self.webhook("payment_intent.canceled", payment)
+        retrieve.assert_not_called()
         self.assertEqual(self.live(payment.order_ref).count(), 1)
 
 
@@ -372,17 +431,23 @@ class TidyUpTests(FulfilBase):
         super().setUp()
         self.user = User.objects.create_user("buyer", "buyer@example.com", "pw")
 
-    def lapsed(self, status=CheckoutPayment.STATUS_PENDING, intent="pi_test", create_payment=True):
+    def lapsed(self, status=CheckoutPayment.STATUS_PENDING, create_payment=True):
         ref = CheckoutPayment.new_order_ref()
         if create_payment:
-            ref = paid_payment(user=self.user, status=status, stripe_payment_intent_id=intent).order_ref
+            # paid_payment pins a unique intent: one order per payment (U4/G1).
+            ref = paid_payment(user=self.user, status=status).order_ref
         CapacityHold.objects.create(owner=self.user, checkout_reference=ref,
                                     expires_at=timezone.now() - timedelta(minutes=1))
         return ref
 
     def stripe_says(self, status=None, error=None):
-        patcher = mock.patch("apps.orders.line_cap.stripe.PaymentIntent.retrieve",
-                             side_effect=error, return_value=SimpleNamespace(status=status))
+        """Stripe's own answer about the pinned payment (via retrieve_intent)."""
+        def answer(intent_id):
+            if error:
+                raise payment_verification.StripeUnavailable(str(error))
+            return {"id": intent_id, "status": status}
+
+        patcher = mock.patch("apps.orders.payment_verification.retrieve_intent", side_effect=answer)
         retrieve = patcher.start()
         self.addCleanup(patcher.stop)
         return retrieve
@@ -392,6 +457,16 @@ class TidyUpTests(FulfilBase):
         self.stripe_says("canceled")
         self.assertEqual(line_cap.release_finished_checkouts(), 1)
         self.assertFalse(capacity.checkout_holds(ref).exists())
+        self.assertEqual(CheckoutPayment.objects.get(order_ref=ref).status, CheckoutPayment.STATUS_FAILED)
+
+    def test_a_different_intent_from_stripe_is_not_trusted(self):
+        ref = self.lapsed()
+        patcher = mock.patch("apps.orders.payment_verification.retrieve_intent",
+                             return_value={"id": "pi_someone_else", "status": "canceled"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(line_cap.release_finished_checkouts(), 0)
+        self.assertTrue(capacity.checkout_holds(ref).exists())
 
     def test_open_or_processing_payment_is_kept(self):
         for state in ("requires_payment_method", "processing", "succeeded"):
@@ -450,8 +525,16 @@ class GuestTests(CapBase):
     def psim(self, quantity):
         return body([plan_line(self.plan, 730, "8.00", quantity=quantity, sim="psim")], f"{8 * quantity:.2f}")
 
-    def test_rules_off_by_default(self):
-        self.assertEqual(self.post(self.basket(6)).status_code, 200)
+    def esim(self, quantity=1):
+        return body([plan_line(self.plan, 730, "8.00", quantity=quantity, sim="esim")], f"{8 * quantity:.2f}")
+
+    def test_guest_basket_guard_off_by_default(self):
+        self.assertEqual(self.post(self.psim(6)).status_code, 200)
+
+    def test_esim_login_is_on_by_default(self):
+        res = self.post(self.esim())
+        self.assertEqual(res.status_code, 401, res.content)
+        self.assertEqual(res.json()["message"], "Log in or create an account to continue with eSIM")
 
     @GUEST_ON
     def test_guest_can_buy_up_to_five(self):
@@ -491,10 +574,14 @@ class GuestTests(CapBase):
 
     @ESIM_LOGIN
     def test_guest_esim_needs_login(self):
-        res = self.post(self.basket(1))
+        res = self.post(self.esim())
         self.assertEqual(res.status_code, 401)
-        self.assertEqual((res.json()["code"], res.json()["reason"]), ("LOGIN_REQUIRED", "esim"))
+        data = res.json()
+        self.assertEqual((data["code"], data["reason"]), ("LOGIN_REQUIRED", "esim"))
+        self.assertEqual((data["message"], data["error"]), (line_cap.ESIM_LOGIN_MESSAGE,) * 2)
+        # Refused before anything exists: no order, no payment.
         self.assertFalse(CheckoutPayment.objects.exists())
+        self.stripe_create.assert_not_called()
 
     @ESIM_LOGIN
     def test_guest_physical_sim_still_allowed(self):
@@ -502,7 +589,45 @@ class GuestTests(CapBase):
 
     @ESIM_LOGIN
     def test_logged_in_esim_allowed(self):
-        self.assertEqual(self.post(self.basket(1), login=True).status_code, 200)
+        self.assertEqual(self.post(self.esim(), login=True).status_code, 200)
+
+    def test_guest_plan_without_a_clear_sim_type_needs_login(self):
+        """Fail closed: a plan line that isn't clearly a physical SIM is treated like an eSIM."""
+        for value in ("", "e-sim", "unknown"):
+            with self.subTest(sim_type=value):
+                line = plan_line(self.plan, 730, "8.00", sim="psim")
+                line.update(simType=value, simTypeKey=value)
+                line["_raw"]["metadata"]["simType"] = value
+                self.assertEqual(self.post(body([line], "8.00")).status_code, 401)
+        self.assertFalse(CheckoutPayment.objects.exists())
+
+    def test_only_an_explicit_false_lets_guests_buy_an_esim(self):
+        for value, blocked in ((False, False), (True, True), (None, True), ("False", True), ("", True), (0, True)):
+            with self.subTest(setting=value), override_settings(MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN=value):
+                self.assertEqual(line_cap.esim_requires_login(), blocked)
+
+    def test_missing_setting_blocks_guest_esim(self):
+        from django.conf import settings as live
+
+        with override_settings():
+            del live.MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN
+            self.assertTrue(line_cap.esim_requires_login())
+            self.assertEqual(self.post(self.esim()).status_code, 401)
+
+    def test_environment_parsing_fails_closed(self):
+        import os
+
+        from core.settings import _off_only_if_explicit
+
+        cases = {None: True, "": True, "True": True, "ture": True, "yes": True,
+                 "False": False, "false": False, " FALSE ": False, "0": False, "off": False, "no": False}
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                env = {} if raw is None else {"ESIM_TEST_FLAG": raw}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    if raw is None:
+                        os.environ.pop("ESIM_TEST_FLAG", None)
+                    self.assertEqual(_off_only_if_explicit("ESIM_TEST_FLAG"), expected)
 
     @ESIM_LOGIN
     @GUEST_ON

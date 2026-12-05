@@ -42,11 +42,12 @@ MAX_OPEN_CLAIMS = 5
 
 
 class ClaimError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400):
+    def __init__(self, code: str, message: str, status: int = 400, usage=None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.usage = usage  # set for a line-limit refusal
 
 
 def _find_sim(iccid: str, msisdn: str):
@@ -113,7 +114,9 @@ def submit_claim(user, *, iccid="", msisdn="", order_reference="") -> LineClaim:
             # same "submitted" answer as any other claim.
             claim.evidence = {**claim.evidence, "at_line_limit": True}
             claim.save(update_fields=["evidence"])
-            audit.record("claim_held_line_limit", actor=user, after=claim.status, claim_id=claim.pk)
+            # Audited like every other refusal (CTO V1.4 §6.2), outside the
+            # rolled-back approval transaction.
+            capacity.record_refusal(user, capacity.ROUTE_CLAIM, exc.usage, claim_id=claim.pk)
         claim.refresh_from_db()
     return claim
 
@@ -154,6 +157,7 @@ def approve(claim: LineClaim, *, reviewer, note="") -> Line:
                 f"This account already has {exc.usage.used} of {exc.usage.limit} lines. Approve only after an "
                 "exception is agreed (Add line > Line cap overrides); no existing line is removed.",
                 409,
+                usage=exc.usage,
             )
 
         line = Line.objects.create(

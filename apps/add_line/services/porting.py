@@ -162,7 +162,7 @@ def submit(port: PortRequest) -> PortRequest:
 
         try:
             code = pac.decrypt(port.encrypted_code)
-            data = get_service().request_uk_port_in(
+            data = get_service(purpose="add_line").request_uk_port_in(
                 line.sim.serial_number or line.sim.iccid, port.portability_msisdn,
                 port.code_type, code, port.wished_date,
             ) or {}

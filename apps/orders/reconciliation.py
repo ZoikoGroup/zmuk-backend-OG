@@ -26,6 +26,18 @@ category, worst first:
                              part of a separately approved, evidence-based backfill
     GUEST_OR_UNVERIFIED      no authenticated owner: stays with the supervised claim process
     NO_ORDER_RECORD          activated SIM with no order rows at all
+
+Each row also gets an ownership class (five-line limit, CTO Addendum V1.4
+§05), which says whether the record may count towards an account's limit.
+Only VERIFIED_ACCOUNT_OWNED may; nothing here links anything automatically:
+
+    VERIFIED_ACCOUNT_OWNED   a server-side record proves the account (authenticated
+                             buyer, or a live Line from a verified process)
+    UNCLAIMED_GUEST          bought as a guest on the website; only the verified
+                             claim process can attach it to an account
+    CONFLICTED               the evidence disagrees (see CONFLICT)
+    MISSING_EVIDENCE         no reliable owner record: old open-endpoint orders
+                             (unverified user_id text only) or no order rows at all
 """
 
 from __future__ import annotations
@@ -52,8 +64,14 @@ CATEGORIES = (
     "NO_ORDER_RECORD",
 )
 
+VERIFIED_ACCOUNT_OWNED = "VERIFIED_ACCOUNT_OWNED"
+UNCLAIMED_GUEST = "UNCLAIMED_GUEST"
+CONFLICTED = "CONFLICTED"
+MISSING_EVIDENCE = "MISSING_EVIDENCE"
+OWNERSHIP_CLASSES = (VERIFIED_ACCOUNT_OWNED, UNCLAIMED_GUEST, CONFLICTED, MISSING_EVIDENCE)
+
 COLUMNS = (
-    "category", "reasons", "row_type", "order_reference", "order_source", "order_created",
+    "category", "ownership_class", "reasons", "row_type", "order_reference", "order_source", "order_created",
     "payment_status", "payment_sim_status", "authenticated_user_id", "unverified_user_id", "user_ids_agree",
     "sim_id", "iccid_last4", "msisdn_last3", "sim_type", "inventory", "provisioning_status", "activated_on",
     "activation_reference_present", "supplier_subscriber_present", "supplier_status",
@@ -83,6 +101,10 @@ class Report:
     @property
     def by_category(self) -> Counter:
         return Counter(row["category"] for row in self.rows)
+
+    @property
+    def by_ownership(self) -> Counter:
+        return Counter(row["ownership_class"] for row in self.rows)
 
     @property
     def by_source(self) -> Counter:
@@ -158,6 +180,17 @@ def _owner(ref, index: _Index):
     return al_order.owner_id if al_order is not None else None
 
 
+def ownership_class(category: str, source: str, owner, has_live_line: bool) -> str:
+    """CTO V1.4 §05 class. Decided only from server-side records, never email."""
+    if category == "CONFLICT":
+        return CONFLICTED
+    if owner is not None or has_live_line:
+        return VERIFIED_ACCOUNT_OWNED
+    if source == "website_checkout":
+        return UNCLAIMED_GUEST
+    return MISSING_EVIDENCE
+
+
 def _commercial(payment, entry) -> dict:
     out = {"plan_id": "", "term": "", "unit_price": "", "list_price": "", "discount_programme": "",
            "coupon_discount": ""}
@@ -224,7 +257,8 @@ def _sim_row(sim: Sim, index: _Index, supplier_status: str) -> dict:
         reasons = ["guest checkout" if payment is not None else "no authenticated owner on record"]
 
     return {
-        "category": category, "reasons": "; ".join(reasons), "row_type": "sim", "order_reference": ref,
+        "category": category, "ownership_class": ownership_class(category, source, owner, live is not None),
+        "reasons": "; ".join(reasons), "row_type": "sim", "order_reference": ref,
         "order_source": source,
         "order_created": _day(payment.created_at if payment else sim_order.created_at if sim_order else None),
         "payment_status": payment.status if payment else "", "payment_sim_status": payment.sim_status if payment else "",
@@ -247,7 +281,9 @@ def _sim_row(sim: Sim, index: _Index, supplier_status: str) -> dict:
 def _order_without_sim_row(payment: CheckoutPayment) -> dict:
     row = {column: "" for column in COLUMNS}
     row.update({
-        "category": "NOT_ACTIVATED", "reasons": "paid website order with SIM plans but no SIM assigned",
+        "category": "NOT_ACTIVATED",
+        "ownership_class": ownership_class("NOT_ACTIVATED", "website_checkout", payment.user_id, False),
+        "reasons": "paid website order with SIM plans but no SIM assigned",
         "row_type": "order_without_sim", "order_reference": payment.order_ref, "order_source": "website_checkout",
         "order_created": _day(payment.created_at), "payment_status": payment.status,
         "payment_sim_status": payment.sim_status,

@@ -36,11 +36,14 @@ _STRIPE_MIN_CHARGE = Decimal("0.30")
 
 
 class CheckoutError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400):
+    def __init__(self, code: str, message: str, status: int = 400, usage=None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        # Set for a line-limit refusal, so the caller can audit it once the
+        # refusal has left any transaction (capacity.record_refusal).
+        self.usage = usage
 
 
 def cart_key(order: AddLineOrder) -> str:
@@ -139,9 +142,10 @@ def _checkout(user, quote, *, switch_choice, billing, delivery_address, contract
 
     try:
         hold = capacity.acquire_hold(user)
-    except capacity.CapacityExceeded:
+    except capacity.CapacityExceeded as exc:
         raise CheckoutError(
-            eligibility.LINE_LIMIT_REACHED, eligibility.MESSAGES[eligibility.LINE_LIMIT_REACHED], 409
+            eligibility.LINE_LIMIT_REACHED, eligibility.MESSAGES[eligibility.LINE_LIMIT_REACHED], 409,
+            usage=exc.usage,
         )
 
     order = AddLineOrder.objects.create(

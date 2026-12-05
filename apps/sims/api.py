@@ -190,6 +190,12 @@ class SimOrderView(APIView):
 
         result = place_sim_order(s.validated_data, payload=request.data)
 
+        if result.blocked:
+            return Response(
+                {"success": False, "code": "SUPPLIER_WRITES_OFF", "message": result.blocked},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         if result.not_configured:
             return Response(
                 {"success": False, "message": result.not_configured},

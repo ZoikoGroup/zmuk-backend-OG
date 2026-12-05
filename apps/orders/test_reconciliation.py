@@ -83,6 +83,40 @@ class ReportTests(TestCase):
         self.assertEqual(self.row(report, "ZK-1700000000")["order_source"], "sim_order_api")
         self.assertEqual(report.rows[0]["category"], "CONFLICT")  # worst first
 
+    def test_ownership_classes(self):
+        """Five-line limit, CTO V1.4 §05: verified, unclaimed guest, conflicted or missing evidence."""
+        candidate, _ = self.checkout(self.alice)
+        guest, _ = self.checkout(None)
+        guest_no_sim, _ = self.checkout(None, with_sim=False)
+        claimed_guest, claimed_sim = self.checkout(None)  # later attached through a verified claim
+        Line.objects.create(owner=self.bob, sim=claimed_sim, status=Line.Status.ACTIVE,
+                            source=Line.Source.LEGACY_CLAIM)
+        conflict, conflict_sim = self.checkout(self.alice)
+        Line.objects.create(owner=self.bob, sim=conflict_sim, status=Line.Status.ACTIVE)
+        no_sim, _ = self.checkout(self.alice, with_sim=False)
+        api_sim = self.sim("ZK-1700000000")
+        Order.objects.create(order_reference="ZK-1700000000", user_id=str(self.alice.pk),
+                             assigned=[{"iccid": api_sim.iccid}])
+        self.sim("WC-1042")  # activated, no order rows at all
+
+        report = reconciliation.build()
+        expected = {
+            candidate.order_ref: reconciliation.VERIFIED_ACCOUNT_OWNED,
+            no_sim.order_ref: reconciliation.VERIFIED_ACCOUNT_OWNED,
+            claimed_guest.order_ref: reconciliation.VERIFIED_ACCOUNT_OWNED,
+            guest.order_ref: reconciliation.UNCLAIMED_GUEST,
+            guest_no_sim.order_ref: reconciliation.UNCLAIMED_GUEST,
+            conflict.order_ref: reconciliation.CONFLICTED,
+            # user_id text from the old open endpoint is not evidence of an owner.
+            "ZK-1700000000": reconciliation.MISSING_EVIDENCE,
+            "WC-1042": reconciliation.MISSING_EVIDENCE,
+        }
+        for ref, ownership in expected.items():
+            with self.subTest(ref=ref):
+                self.assertEqual(self.row(report, ref)["ownership_class"], ownership)
+        self.assertEqual(report.by_ownership[reconciliation.MISSING_EVIDENCE], 2)
+        self.assertEqual(set(report.by_ownership) - set(reconciliation.OWNERSHIP_CLASSES), set())
+
     def test_duplicates_and_user_id_mismatch_are_conflicts(self):
         payment, sim = self.checkout(self.alice)
         Order.objects.create(order_reference="ZK-OTHER", assigned=[{"iccid": sim.iccid}])
@@ -158,4 +192,7 @@ class ReportTests(TestCase):
                 content = handle.read()
         self.assertIn("CANDIDATE_VERIFIED_OWNER", content)
         self.assertIn("CANDIDATE_VERIFIED_OWNER", out.getvalue())
+        self.assertIn("ownership_class", content.splitlines()[0])
+        self.assertIn("VERIFIED_ACCOUNT_OWNED", out.getvalue())
+        self.assertIn("MISSING_EVIDENCE", out.getvalue())
         self.assertIn("Nothing in the database was changed", out.getvalue())

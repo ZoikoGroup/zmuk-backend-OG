@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.add_line.models import AddLineOrder, CapacityHold, ContractAcceptance, Line
+from apps.add_line.models import AddLineOrder, CapacityHold, ContractAcceptance, Line, LineEvent
 from apps.add_line.services import payments
 from apps.add_line.services.quote import build_quote, issue_token
 from apps.coupons.models import Coupon, CouponUsage
@@ -180,6 +180,10 @@ class StartCheckoutTests(CheckoutTestCase):
         resp, _ = self.checkout()
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.json()["code"], "LINE_LIMIT_REACHED")
+        # CTO V1.4 §6.2: the refusal is audited (route and counts), not emailed.
+        event = LineEvent.objects.get(kind="line_limit_refused")
+        self.assertEqual((event.detail["route"], event.detail["occupied"], event.detail["limit"]),
+                         ("add_a_number", 5, 5))
 
     def test_stripe_failure_releases_everything(self):
         self.create_intent.side_effect = RuntimeError("stripe down")

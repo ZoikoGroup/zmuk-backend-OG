@@ -718,6 +718,11 @@ class SwitchCheckoutView(APIView):
                 ip_address=request.META.get("REMOTE_ADDR"), user_agent=request.META.get("HTTP_USER_AGENT", ""),
             )
         except ordering.OrderError as exc:
+            if exc.usage is not None:  # line-limit refusal: audited (CTO V1.4 §6.2)
+                from apps.add_line.services import capacity
+
+                capacity.record_refusal(request.user, capacity.ROUTE_SWITCH, exc.usage,
+                                        switch_request=reference)
             return _order_fail(exc)
         return _ok("Your order is ready for payment." if result["payment_required"]
                    else "Your order has been placed. No payment was taken.",

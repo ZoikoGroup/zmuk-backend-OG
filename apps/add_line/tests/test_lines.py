@@ -125,7 +125,8 @@ class ClaimLineLimitTests(TestCase):
         claim = LineClaim.objects.get()
         self.assertTrue(claim.evidence["at_line_limit"])
         self.assertEqual(Line.objects.filter(owner=self.user).count(), 5)  # nothing added or removed
-        self.assertTrue(LineEvent.objects.filter(kind="claim_held_line_limit").exists())
+        event = LineEvent.objects.get(kind="line_limit_refused")
+        self.assertEqual((event.detail["route"], event.detail["claim_id"]), ("claim", claim.pk))
 
     def test_support_cannot_approve_at_the_limit_without_an_exception(self):
         self.fill()

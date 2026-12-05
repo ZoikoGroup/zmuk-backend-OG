@@ -58,11 +58,14 @@ _PRICE_KEYS = ("monthly_price", "promo", "delivery_fee", "charge_today", "recurr
 
 
 class OrderError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400):
+    def __init__(self, code: str, message: str, status: int = 400, usage=None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        # Line-limit refusal from the add_line checkout: the view audits it once
+        # the order transaction has been rolled back (CTO V1.4 §6.2).
+        self.usage = usage
 
 
 def _not_found():
@@ -510,7 +513,7 @@ def start_checkout(switch: SwitchRequest, user, *, ip_address=None, user_agent="
                 metadata={"switch_request": switch.reference, "contract_reference": pack.reference},
             )
         except checkout.CheckoutError as exc:
-            raise OrderError(exc.code, exc.message, exc.status)
+            raise OrderError(exc.code, exc.message, exc.status, usage=exc.usage)
 
         switch.order = order
         switch.save(update_fields=["order", "updated_at"])

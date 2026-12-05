@@ -212,6 +212,8 @@ class CheckoutView(APIView):
                 save_card_consent_version=data["save_card_consent_version"],
             )
         except checkout.CheckoutError as exc:
+            if exc.usage is not None:  # line-limit refusal: audited (CTO V1.4 §6.2)
+                capacity.record_refusal(request.user, capacity.ROUTE_ADD_A_NUMBER, exc.usage)
             return _error(exc.code, exc.message, exc.status)
 
         if client_secret is None:

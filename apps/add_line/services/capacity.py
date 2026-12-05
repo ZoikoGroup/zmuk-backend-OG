@@ -205,6 +205,64 @@ def flag_over_limit_accounts() -> int:
     return flagged
 
 
+# ── Refused additions: audited, escalated only on unusual volume ─────────
+# CTO V1.4 §6.2: a refusal at the limit is recorded, never emailed one by
+# one. Only an account refused unusually often in a short window is
+# escalated to Operations (once per window).
+
+REFUSED_KIND = "line_limit_refused"
+REFUSALS_ESCALATED_KIND = "line_limit_refusals_escalated"
+
+# Where the refused addition came from (kept in the audit record).
+ROUTE_WEBSITE_CHECKOUT = "website_checkout"
+ROUTE_ADD_A_NUMBER = "add_a_number"
+ROUTE_SWITCH = "switch_and_save"
+ROUTE_CLAIM = "claim"
+
+
+def record_refusal(user, route: str, usage: CapacityUsage | None = None, requested: int = 1, **detail) -> None:
+    """Audit one refused addition and escalate unusual volume. Never raises.
+
+    Call it outside any database transaction that is about to be rolled back
+    (i.e. after the refusal has left the transaction), or the record is lost.
+    """
+    import logging
+
+    from . import audit
+
+    try:
+        usage = usage or get_usage(user)
+        audit.record(
+            REFUSED_KIND, actor=user, account_id=user.pk, route=route,
+            occupied=usage.used, limit=usage.limit, requested=requested, **detail,
+        )
+        _escalate_if_unusual(user)
+    except Exception:
+        logging.getLogger("apps.add_line").exception("Could not record a line-limit refusal for account %s", user.pk)
+
+
+def _escalate_if_unusual(user) -> None:
+    from django.db import transaction as db_transaction
+
+    from core.notify import notify_team_of_repeated_line_limit_refusals
+
+    from ..models import LineEvent
+    from . import audit
+
+    threshold = settings.LINE_LIMIT_REFUSAL_ALERT_COUNT
+    hours = settings.LINE_LIMIT_REFUSAL_ALERT_HOURS
+    if threshold < 1:
+        return
+    since = timezone.now() - timedelta(hours=hours)
+    events = LineEvent.objects.filter(detail__account_id=user.pk, created_at__gte=since)
+    count = events.filter(kind=REFUSED_KIND).count()
+    if count < threshold or events.filter(kind=REFUSALS_ESCALATED_KIND).exists():
+        return
+    audit.record(REFUSALS_ESCALATED_KIND, account_id=user.pk, refusals=count, hours=hours)
+    account_id = user.pk
+    db_transaction.on_commit(lambda: notify_team_of_repeated_line_limit_refusals(account_id, count, hours))
+
+
 # ── Website checkout: one slot per SIM line in the basket ────────────────
 
 

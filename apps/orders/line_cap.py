@@ -19,8 +19,9 @@ Baskets" (3 Dec 2026, clarifies V1.2 item 5.1):
     a basket guard, not a per-person limit — and eSIMs need a login.
 
 Switched by MAIN_CHECKOUT_LINE_CAP_ENABLED (+ optional canary account list);
-the guest rules by MAIN_CHECKOUT_GUEST_LIMIT_ENABLED and
-MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN.
+the guest basket guard by MAIN_CHECKOUT_GUEST_LIMIT_ENABLED. The eSIM login
+rule (MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN) is ON unless explicitly switched off
+and fails closed on a missing or invalid value (CTO Addendum V1.4 §6.1).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import logging
 
 import stripe
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from apps.add_line.services import capacity
@@ -108,8 +110,21 @@ class GuestBasketRefused(Exception):
         return {"error": self.message, "code": self.code, "message": self.message, **self.extra}
 
 
+ESIM_LOGIN_MESSAGE = "Log in or create an account to continue with eSIM"  # CTO V1.4 §6.1 wording
+
+
+def esim_requires_login() -> bool:
+    """Fails closed (CTO V1.4 §6.1): only an explicit False lets guests buy an eSIM.
+    A missing or malformed setting keeps the rule on."""
+    return getattr(settings, "MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN", True) is not False
+
+
 def check_guest_basket(user, priced_lines) -> None:
     """Guest-only basket rules; raises `GuestBasketRefused`. Logged-in buyers pass.
+
+    eSIM (CTO V1.4 §6.1): a guest may only buy plan lines that are clearly
+    physical SIMs. An eSIM — or a plan line whose SIM type is missing or not
+    recognised — needs an account. Checked before any order or payment exists.
 
     The quantity guard is NOT a per-person limit across orders (addendum 03):
     an anonymous order has no account to count against.
@@ -117,15 +132,8 @@ def check_guest_basket(user, priced_lines) -> None:
     if user is not None and user.is_authenticated:
         return
     plans = [line for line in priced_lines if line.get("type") == "plan"]
-    if getattr(settings, "MAIN_CHECKOUT_ESIM_REQUIRES_LOGIN", False) and any(
-        sim_type_of(line) == "esim" for line in plans
-    ):
-        raise GuestBasketRefused(
-            "LOGIN_REQUIRED",
-            "Please log in or create an account to buy an eSIM. Physical SIMs can still be bought as a guest.",
-            401,
-            reason="esim",
-        )
+    if esim_requires_login() and any(sim_type_of(line) != "psim" for line in plans):
+        raise GuestBasketRefused("LOGIN_REQUIRED", ESIM_LOGIN_MESSAGE, 401, reason="esim")
     if getattr(settings, "MAIN_CHECKOUT_GUEST_LIMIT_ENABLED", False):
         limit = settings.MAIN_CHECKOUT_GUEST_MAX_LINES
         count = lines_in_basket(plans)
@@ -221,9 +229,55 @@ def hold_for_operations(payment: CheckoutPayment, reason: str) -> None:
 # ── Giving slots back ────────────────────────────────────────────────────
 
 
-def on_payment_cancelled(order_ref: str) -> int:
-    """Stripe says the payment was cancelled: no charge can follow, so release."""
-    return release(order_ref, "payment_cancelled")
+def _release_unpaid(payment_pk: int, reason: str) -> int:
+    """Release a checkout's slots inside one locked step (CTO V1.4 §04 race safety).
+
+    Locks the order row — the same lock SIM fulfilment takes before activating
+    (`sim_fulfilment._claim`) — then re-checks that the order is not paid, not
+    payment-verified and not processed. Only then is it marked failed and its
+    slots given back. Returns how many slots were released.
+    """
+    with transaction.atomic():
+        payment = CheckoutPayment.objects.select_for_update().filter(pk=payment_pk).first()
+        if payment is None:
+            return 0
+        if (payment.status == CheckoutPayment.STATUS_PAID or payment.processed
+                or payment.payment_verified_at is not None):
+            logger.warning("Not releasing line slots of %s (%s): the order is paid or in progress",
+                           payment.order_ref, reason)
+            return 0
+        if payment.status == CheckoutPayment.STATUS_PENDING:
+            payment.status = CheckoutPayment.STATUS_FAILED
+            payment.save(update_fields=["status", "updated_at"])
+        return release(payment.order_ref, reason)
+
+
+def stripe_says_cancelled(payment: CheckoutPayment) -> bool:
+    """Ask Stripe about the order's own pinned payment. True only if Stripe
+    reports it cancelled. Raises `payment_verification.StripeUnavailable` when
+    Stripe can't be asked (nothing is decided then)."""
+    from .payment_verification import retrieve_intent
+
+    pinned = payment.stripe_payment_intent_id or ""
+    if not pinned:
+        return False
+    intent = retrieve_intent(pinned)
+    return _field(intent, "id") == pinned and _field(intent, "status") == "canceled"
+
+
+def on_payment_cancelled(payment: CheckoutPayment) -> int:
+    """A "payment cancelled" webhook arrived for this order's pinned payment.
+
+    The event is only a prompt (CTO V1.4 §04): Stripe is asked directly, and
+    the slots go back only if Stripe confirms the cancellation. Raises
+    `StripeUnavailable` if Stripe can't be asked, so the webhook can ask
+    Stripe to retry. Returns how many slots were released.
+    """
+    if not stripe_says_cancelled(payment):
+        logger.warning("Cancel event for %s, but Stripe does not report the payment cancelled; slots kept",
+                       payment.order_ref)
+        return 0
+    return _release_unpaid(payment.pk, "payment_cancelled")
 
 
 def release_finished_checkouts(limit: int = 50) -> int:
@@ -243,7 +297,6 @@ def release_finished_checkouts(limit: int = 50) -> int:
     if not refs:
         return 0
     payments = {p.order_ref: p for p in CheckoutPayment.objects.filter(order_ref__in=refs)}
-    key = getattr(settings, "STRIPE_SECRET_KEY", "") or ""
     released, reads = 0, 0
     for ref in refs:
         payment = payments.get(ref)
@@ -252,26 +305,29 @@ def release_finished_checkouts(limit: int = 50) -> int:
             # request failed in between), so nothing can be paid for it.
             released += release(ref, "order_not_created")
             continue
-        if payment.status == CheckoutPayment.STATUS_PAID or not payment.stripe_payment_intent_id or not key:
+        if payment.status == CheckoutPayment.STATUS_PAID or not payment.stripe_payment_intent_id:
             continue
         if reads >= limit:
             break
         reads += 1
-        stripe.api_key = key
         try:
-            state = _status(stripe.PaymentIntent.retrieve(payment.stripe_payment_intent_id))
+            cancelled = stripe_says_cancelled(payment)
         except Exception:
             logger.warning("Could not read payment for checkout %s; keeping its line slots", ref)
             continue
-        if state == "canceled":
-            released += release(ref, "payment_cancelled")
+        if cancelled:
+            released += _release_unpaid(payment.pk, "payment_cancelled")
     return released
 
 
-def _status(intent) -> str:
+def _field(intent, name: str) -> str:
     if isinstance(intent, dict):
-        return str(intent.get("status") or "")
-    return str(getattr(intent, "status", "") or "")
+        return str(intent.get(name) or "")
+    return str(getattr(intent, name, "") or "")
+
+
+def _status(intent) -> str:
+    return _field(intent, "status")
 
 
 def free_unpaid_checkouts(user, keep: str) -> int:
@@ -309,9 +365,7 @@ def free_unpaid_checkouts(user, keep: str) -> int:
             continue
         if state != "canceled":
             continue
-        payment.status = CheckoutPayment.STATUS_FAILED
-        payment.save(update_fields=["status", "updated_at"])
-        release(payment.order_ref, "replaced_by_new_checkout")
-        logger.info("Cancelled unpaid checkout %s to free line slots for a new basket", payment.order_ref)
-        freed += 1
+        if _release_unpaid(payment.pk, "replaced_by_new_checkout"):
+            logger.info("Cancelled unpaid checkout %s to free line slots for a new basket", payment.order_ref)
+            freed += 1
     return freed
