@@ -23,12 +23,13 @@ from .serializers import (
     EligibilitySerializer,
     LineClaimSerializer,
     LineSerializer,
+    NicknameSerializer,
     PortCodeSerializer,
     PortRequestCreateSerializer,
     PortRequestSerializer,
     QuoteRequestSerializer,
 )
-from .services import capacity, checkout, claims, eligibility, pac, payments, porting
+from .services import audit, capacity, checkout, claims, eligibility, pac, payments, porting
 from .services.quote import QuoteError, build_quote, issue_token
 from .services.secrets import request_problem, usable_secret
 
@@ -64,10 +65,40 @@ class LinesView(APIView):
         ).exclude(fulfilment_status=AddLineOrder.FulfilmentStatus.CANCELLED)
         usage = capacity.get_usage(request.user)
         return Response({
-            "lines": LineSerializer(lines, many=True).data,
+            "lines": LineSerializer(lines, many=True, context={"request": request}).data,
             "pending_orders": AddLineOrderSerializer(pending_orders, many=True).data,
             "capacity": {"used": usage.used, "limit": usage.limit, "remaining": usage.remaining},
         })
+
+
+class NicknameThrottle(UserRateThrottle):
+    scope = "add_line_nickname"
+    rate = "30/hour"
+
+
+class LineNicknameView(APIView):
+    """PATCH /api/v1/lines/<line_id>/nickname/  {"nickname": "Sam's phone"}  ("" clears it)
+
+    Only the line's owner (404 otherwise). Sanitised, at most 30 characters,
+    and every change is recorded in the line's audit trail (Change plan C8).
+    """
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [NicknameThrottle]
+
+    def patch(self, request, line_id):
+        line = get_object_or_404(Line, uuid=line_id, owner=request.user)
+        s = NicknameSerializer(data=request.data)
+        if not s.is_valid():
+            message = "; ".join(str(e) for errors in s.errors.values() for e in errors)
+            return _error("NICKNAME_INVALID", message, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        before, after = line.nickname, s.validated_data["nickname"]
+        if before != after:
+            line.nickname = after
+            line.save(update_fields=["nickname", "updated_at"])
+            audit.record("nickname_changed", line=line, actor=request.user, nickname_before=before,
+                         nickname_after=after)
+        return Response({"id": str(line.uuid), "nickname": line.nickname or None})
 
 
 class ClaimThrottle(UserRateThrottle):
@@ -181,6 +212,8 @@ class CheckoutView(APIView):
                 save_card_consent_version=data["save_card_consent_version"],
             )
         except checkout.CheckoutError as exc:
+            if exc.usage is not None:  # line-limit refusal: audited (CTO V1.4 §6.2)
+                capacity.record_refusal(request.user, capacity.ROUTE_ADD_A_NUMBER, exc.usage)
             return _error(exc.code, exc.message, exc.status)
 
         if client_secret is None:

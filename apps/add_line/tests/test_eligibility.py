@@ -92,6 +92,129 @@ class CapacityTests(TestCase):
         self.assertIn("released 1 expired", out.getvalue())
 
 
+@override_settings(MAX_CONSUMER_LINES=5, LINE_HOLD_MINUTES=30)
+class CheckoutReservationTests(TestCase):
+    """Five-line limit addendum (3 Dec 2026): website checkout uses the same cap."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("alice", "alice@example.com", "pw")
+
+    def own(self, n, status=Line.Status.ACTIVE):
+        for _ in range(n):
+            Line.objects.create(owner=self.user, status=status)
+
+    def test_four_owned_plus_three_rejects_whole_basket(self):
+        self.own(4)
+        with self.assertRaises(capacity.CapacityExceeded) as ctx:
+            capacity.reserve_for_checkout(self.user, 3, "CHK-A")
+        self.assertEqual(ctx.exception.requested, 3)
+        self.assertEqual(ctx.exception.usage.as_dict(), {"limit": 5, "occupied": 4, "remaining": 1})
+        self.assertFalse(CapacityHold.objects.exists())  # nothing partly reserved
+
+    def test_three_owned_plus_two_reserves_both(self):
+        self.own(3)
+        holds = capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        self.assertEqual(len(holds), 2)
+        self.assertEqual(capacity.get_usage(self.user).as_dict(), {"limit": 5, "occupied": 5, "remaining": 0})
+        self.assertTrue(all(h.checkout_reference == "CHK-A" for h in holds))
+
+    def test_retry_for_same_checkout_does_not_take_more(self):
+        self.own(3)
+        first = capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        again = capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        self.assertEqual({h.pk for h in first}, {h.pk for h in again})
+        self.assertEqual(capacity.get_usage(self.user).holds, 2)
+
+    def test_second_checkout_cannot_take_the_last_slot_twice(self):
+        self.own(4)
+        capacity.reserve_for_checkout(self.user, 1, "CHK-A")
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.reserve_for_checkout(self.user, 1, "CHK-B")
+
+    def test_checkout_and_add_line_share_the_cap(self):
+        self.own(3)
+        capacity.reserve_for_checkout(self.user, 1, "CHK-A")
+        capacity.acquire_hold(self.user)
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.reserve_for_checkout(self.user, 1, "CHK-B")
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.acquire_hold(self.user)
+
+    def test_pending_line_counts(self):
+        self.own(4, Line.Status.PENDING_ACTIVATION)
+        with self.assertRaises(capacity.CapacityExceeded):
+            capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+
+    def test_basket_size_change_replaces_the_slots(self):
+        capacity.reserve_for_checkout(self.user, 3, "CHK-A")
+        holds = capacity.reserve_for_checkout(self.user, 1, "CHK-A")
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(capacity.checkout_holds("CHK-A").count(), 1)
+        self.assertEqual(capacity.get_usage(self.user).holds, 1)
+
+    def test_expired_slots_are_not_revived_by_a_new_reservation(self):
+        capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        CapacityHold.objects.update(expires_at=timezone.now() - timedelta(minutes=1))
+        capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        capacity.mark_checkout_paid("CHK-A")
+        self.assertEqual(capacity.get_usage(self.user).holds, 2)
+
+    def test_paid_slots_never_expire_and_cron_leaves_checkout_holds_alone(self):
+        capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        self.assertEqual(capacity.mark_checkout_paid("CHK-A"), 2)
+        self.assertEqual(capacity.release_expired(), 0)
+        self.assertEqual(capacity.get_usage(self.user).holds, 2)
+
+    def test_cron_does_not_release_unpaid_expired_checkout_holds(self):
+        capacity.reserve_for_checkout(self.user, 1, "CHK-A")
+        CapacityHold.objects.update(expires_at=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(capacity.release_expired(), 0)
+        self.assertEqual(CapacityHold.objects.get().status, CapacityHold.Status.HELD)
+        self.assertEqual(capacity.get_usage(self.user).holds, 0)  # but no longer counts
+
+    def test_release_gives_slots_back(self):
+        capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        self.assertEqual(capacity.release_checkout_holds("CHK-A", "payment_failed"), 2)
+        self.assertEqual(capacity.get_usage(self.user).remaining, 5)
+
+    def test_line_consumes_one_slot_without_double_counting(self):
+        capacity.reserve_for_checkout(self.user, 2, "CHK-A")
+        capacity.mark_checkout_paid("CHK-A")
+        line = Line.objects.create(owner=self.user, status=Line.Status.PENDING_ACTIVATION)
+        self.assertTrue(capacity.consume_checkout_hold("CHK-A", line))
+        usage = capacity.get_usage(self.user)
+        self.assertEqual((usage.lines, usage.holds, usage.used), (1, 1, 2))
+        self.assertEqual(CapacityHold.objects.get(status=CapacityHold.Status.CONSUMED).consumed_by, line)
+
+    def test_consume_without_reservation_is_harmless(self):
+        line = Line.objects.create(owner=self.user)
+        self.assertFalse(capacity.consume_checkout_hold("CHK-OLD", line))
+
+    def test_another_accounts_line_cannot_consume_the_slot(self):
+        other = User.objects.create_user("bob", "bob@example.com", "pw")
+        capacity.reserve_for_checkout(self.user, 1, "CHK-A")
+        self.assertFalse(capacity.consume_checkout_hold("CHK-A", Line.objects.create(owner=other)))
+
+    def test_sim_swap_is_the_same_line_not_another(self):
+        """QA 06: a SIM-type change moves the line to a new SIM (sim_change
+        reconcile sets line.sim); the account still holds the same lines."""
+        from apps.sims.models import Sim
+
+        old = Sim.objects.create(iccid="8944000000000000101", type_of_sim="UICC")
+        new = Sim.objects.create(iccid="8944000000000000102", type_of_sim="eUICC")
+        self.own(3)
+        line = Line.objects.create(owner=self.user, sim=old, status=Line.Status.ACTIVE)
+        before = capacity.get_usage(self.user).used
+        line.sim = new
+        line.save(update_fields=["sim"])
+        self.assertEqual(capacity.get_usage(self.user).used, before)
+        self.assertEqual(len(capacity.reserve_for_checkout(self.user, 1, "CHK-A")), 1)  # 4 + 1 still fits
+
+    def test_zero_count_reserves_nothing(self):
+        self.own(5)
+        self.assertEqual(capacity.reserve_for_checkout(self.user, 0, "CHK-A"), [])
+
+
 @override_settings(MAX_CONSUMER_LINES=5, ADD_LINE_REAUTH_MINUTES=60)
 class EligibilityTests(TestCase):
     def setUp(self):

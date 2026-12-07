@@ -615,12 +615,16 @@ class IdempotencyRecord(models.Model):
 class LineOperationLock(models.Model):
     """At most one line-changing operation per line at a time.
 
-    Held while a SIM type change (and later a Task 04 replacement / suspension)
-    is open; released when it ends. Acquire through `services.line_lock`.
+    Held while a SIM type change, a plan change (and later a Task 04
+    replacement / suspension) is open; released when it ends. Acquire through
+    `services.line_lock`. Number transfers (PAC/STAC) don't hold this lock:
+    an open `PortRequest` counts as the line being busy, and the transfer code
+    refuses to start or send while a lock is held (Plan change V1.1 B2).
     """
 
     class Operation(models.TextChoices):
         SIM_TYPE_CHANGE = "sim_type_change", "SIM type change"
+        PLAN_CHANGE = "plan_change", "Plan change"
         SIM_REPLACEMENT = "sim_replacement", "SIM replacement (Task 04)"
         SUSPENSION = "suspension", "Suspension (Task 04)"
 
@@ -632,6 +636,9 @@ class LineOperationLock(models.Model):
     acquired_at = models.DateTimeField(auto_now_add=True)
     released_at = models.DateTimeField(null=True, blank=True)
     release_reason = models.CharField(max_length=64, blank=True, default="")
+    # When Operations was alerted that this lock looks stuck (alerted once;
+    # a stuck lock is never released automatically). Plan change V1.2 §03.
+    stale_alerted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-acquired_at"]

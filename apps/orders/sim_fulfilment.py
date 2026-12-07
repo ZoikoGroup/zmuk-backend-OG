@@ -207,7 +207,10 @@ def _claim(payment_pk: int):
     """Lock the payment and mark it processing. Returns it, or None to skip."""
     from apps.sims.models import Sim
 
+    from . import line_cap
+
     already_activated = None
+    limit_hold = ""
     with transaction.atomic():
         payment = CheckoutPayment.objects.select_for_update().filter(pk=payment_pk).first()
         if not _is_due(payment):
@@ -218,6 +221,12 @@ def _claim(payment_pk: int):
             payment.sim_last_error = "A SIM is already activated for this order, so no other SIM was activated."
             payment.save(update_fields=["sim_status", "sim_last_error", "updated_at"])
             already_activated = payment
+        elif limit_hold := line_cap.commit_slots(payment):
+            # Five-line limit: paid, but no confirmed slot → nothing goes to
+            # Transatel; Operations resolve it (exception or refund).
+            payment.sim_status = CheckoutPayment.SIM_REVIEW
+            payment.sim_last_error = limit_hold
+            payment.save(update_fields=["sim_status", "sim_last_error", "updated_at"])
         else:
             payment.sim_status = CheckoutPayment.SIM_PROCESSING
             payment.sim_attempts += 1
@@ -226,6 +235,9 @@ def _claim(payment_pk: int):
 
     if already_activated is not None:
         _alert(already_activated)  # outside the lock: sending email can be slow
+        return None
+    if limit_hold:
+        line_cap.hold_for_operations(payment, limit_hold)
         return None
     return payment
 
@@ -315,6 +327,12 @@ def fulfil_payment(payment_pk: int) -> str:
     else:
         logger.warning("SIM fulfilment for %s ended as %s: %s", payment.order_ref, outcome, detail)
         _alert(payment)
+
+    # Activated SIMs → Lines on the buyer's account (off unless
+    # MAIN_CHECKOUT_LINE_SYNC_ENABLED; never raises, never changes the order).
+    from .line_sync import after_fulfilment
+
+    after_fulfilment(payment.pk)
     return outcome
 
 

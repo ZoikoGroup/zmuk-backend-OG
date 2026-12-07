@@ -163,8 +163,8 @@ class StepUpGrantAdmin(ReadOnlyAdmin):
 
 @admin.register(LineOperationLock)
 class LineOperationLockAdmin(ReadOnlyAdmin):
-    list_display = ("line", "operation", "reference", "acquired_at", "released_at")
-    list_filter = ("operation",)
+    list_display = ("line", "operation", "reference", "acquired_at", "released_at", "stale_alerted_at")
+    list_filter = ("operation", ("stale_alerted_at", admin.EmptyFieldListFilter))
 
 
 @admin.register(SwapSimStock)

@@ -1,5 +1,8 @@
+from django import forms
 from django.contrib import admin
-from .models import BqOrder, CheckoutPayment, StripeWebhookEvent
+
+from . import slot_release
+from .models import BqOrder, CheckoutPayment, LineSlotRelease, StripeWebhookEvent
 from django.utils.html import format_html
 import json
 
@@ -124,6 +127,134 @@ class CheckoutPaymentAdmin(admin.ModelAdmin):
             pretty
         )
     formatted_payload.short_description = "Cart/Billing JSON"
+
+class _ReleaseForm(forms.ModelForm):
+    """Base for the two release steps: the service does the work in clean(),
+    so a refusal shows on the form and nothing is saved by the admin itself."""
+
+    user = None  # set per request in LineSlotReleaseAdmin.get_form
+
+    class Meta:
+        model = LineSlotRelease
+        fields = []
+
+    def _run(self, call):
+        try:
+            self.instance = call()
+        except slot_release.ReleaseRefused as exc:
+            raise forms.ValidationError(exc.message, code=exc.code)
+
+
+class FinanceReleaseForm(_ReleaseForm):
+    order_ref = forms.CharField(max_length=24, label="Order reference", help_text="The website order, CHK-…")
+    refund_id = forms.CharField(
+        max_length=255, label="Stripe refund ID",
+        help_text="re_… from the Stripe dashboard. The server checks with Stripe that this refund belongs to "
+                  "the order's own payment, has succeeded and covers the full order amount and currency.",
+    )
+    finance_note = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), required=False, label="Note")
+
+    def clean(self):
+        data = super().clean()
+        if not self.errors:
+            self._run(lambda: slot_release.finance_verify(
+                self.user, data["order_ref"], data["refund_id"], data.get("finance_note", "")))
+        return data
+
+
+class OperationsReleaseForm(_ReleaseForm):
+    DECISIONS = [("release", "Release the slots"), ("escalate", "Escalate — keep the slots")]
+    decision = forms.ChoiceField(choices=DECISIONS, widget=forms.RadioSelect, initial="release")
+    no_line_active = forms.BooleanField(
+        required=False, label="No line from this order is active or pending on Transatel/Auriga")
+    no_supplier_command = forms.BooleanField(
+        required=False, label="No Transatel order or activation for this order was accepted or is in progress")
+    order_on_hold = forms.BooleanField(
+        required=False, label="The order is on hold / cancelled and must never be activated")
+    supplier_check_reference = forms.CharField(
+        max_length=128, required=False, label="Transatel/Auriga check reference",
+        help_text="Ticket or Auriga reference for the check you did.")
+    note = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), required=False,
+                           help_text="Required when escalating.")
+
+    def clean(self):
+        data = super().clean()
+        if self.errors:
+            return data
+        pk = self.instance.pk
+        if data.get("decision") == "escalate":
+            self._run(lambda: slot_release.escalate(self.user, pk, data.get("note", "")))
+        else:
+            confirmation = slot_release.OperationsConfirmation(
+                no_line_active=data.get("no_line_active", False),
+                no_supplier_command=data.get("no_supplier_command", False),
+                order_on_hold=data.get("order_on_hold", False),
+                supplier_check_reference=data.get("supplier_check_reference", ""),
+                note=data.get("note", ""),
+            )
+            self._run(lambda: slot_release.operations_release(self.user, pk, confirmation))
+        return data
+
+
+@admin.register(LineSlotRelease)
+class LineSlotReleaseAdmin(admin.ModelAdmin):
+    """Two-person release of a refunded order's line slots (CTO Addendum V1.4 §6.3).
+
+    Finance: Add → order reference + Stripe refund ID. Operations (a different
+    person): open the release → confirm the Transatel checks → Release, or
+    Escalate if anything is unclear. Every step is audited; rows are never
+    edited or deleted by hand.
+    """
+
+    list_display = ("order_ref", "status", "slots_held", "slots_released", "refund_id",
+                    "finance_by", "operations_by", "created_at")
+    list_filter = ("status",)
+    search_fields = ("order_ref", "refund_id", "charge_id")
+    ALL_FIELDS = (
+        "order_ref", "status", "slots_held", "refund_id", "charge_id", "refund_amount_pence", "refund_currency",
+        "finance_by", "finance_at", "finance_note", "operations_by", "operations_at", "supplier_check_reference",
+        "operations_note", "slots_released", "escalated_by", "escalated_at", "escalation_note", "created_at",
+    )
+
+    def get_readonly_fields(self, request, obj=None):
+        return () if obj is None else self.ALL_FIELDS
+
+    def get_fields(self, request, obj=None):
+        form = self.get_form(request, obj)
+        return list(form.base_fields) + list(self.get_readonly_fields(request, obj))
+
+    def get_fieldsets(self, request, obj=None):
+        return [(None, {"fields": self.get_fields(request, obj)})]
+
+    def _awaiting(self, obj):
+        return obj is not None and obj.status == LineSlotRelease.Status.AWAITING_OPERATIONS
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        if obj is None:
+            base = FinanceReleaseForm
+        elif self._awaiting(obj):
+            base = OperationsReleaseForm
+        else:
+            base = _ReleaseForm
+        return type(base.__name__, (base,), {"user": request.user})
+
+    def has_add_permission(self, request):
+        return request.user.has_perm(slot_release.FINANCE_PERM)
+
+    def has_change_permission(self, request, obj=None):
+        allowed = (request.user.has_perm(slot_release.OPERATIONS_PERM)
+                   or request.user.has_perm(slot_release.FINANCE_PERM))
+        return allowed and (obj is None or self._awaiting(obj))
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        pass  # already saved by apps/orders/slot_release.py inside the form's clean()
+
+    def save_related(self, request, form, formsets, change):
+        pass
+
 
 @admin.register(StripeWebhookEvent)
 class StripeWebhookEventAdmin(admin.ModelAdmin):

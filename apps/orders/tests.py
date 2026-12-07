@@ -30,7 +30,8 @@ def make_plan(name="Everyday 10GB", audience=Plan.Audience.GENERAL, **kwargs):
     return Plan.objects.create(name=name, audience=audience, **{**defaults, **kwargs})
 
 
-def plan_line(plan, duration=730, price="8.00", quantity=1, sim="esim"):
+def plan_line(plan, duration=730, price="8.00", quantity=1, sim="psim"):
+    # Physical SIM by default: guests can't buy an eSIM (CTO V1.4 §6.1, on by default).
     """A cart line as app/checkout/page.tsx sends it (normalised item + _raw)."""
     return {
         "cartKey": f"plan-{plan.id}-{duration}-{sim}",

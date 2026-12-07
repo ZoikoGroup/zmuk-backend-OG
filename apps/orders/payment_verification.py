@@ -88,6 +88,18 @@ def retrieve_intent(intent_id: str) -> dict:
         raise StripeUnavailable(type(exc).__name__) from exc
 
 
+def retrieve_refund(refund_id: str) -> dict:
+    """A Refund from Stripe (for the two-person slot release)."""
+    key = getattr(settings, "STRIPE_SECRET_KEY", "") or ""
+    if not key:
+        raise StripeUnavailable("Payments are not configured.")
+    stripe.api_key = key
+    try:
+        return to_plain(stripe.Refund.retrieve(refund_id)) or {}
+    except Exception as exc:
+        raise StripeUnavailable(type(exc).__name__) from exc
+
+
 def check_intent(payment: CheckoutPayment, intent: dict) -> Verdict:
     """Compare a PaymentIntent from Stripe with the order. No side effects."""
     pinned = payment.stripe_payment_intent_id or ""

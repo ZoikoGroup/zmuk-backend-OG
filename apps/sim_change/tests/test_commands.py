@@ -2,8 +2,9 @@
 
 from django.test import TestCase, override_settings
 
+from apps.add_line.models import PortRequest
 from apps.sim_change.models import ProviderCommand, SimTypeChangeEvent
-from apps.sim_change.services import commands
+from apps.sim_change.services import commands, line_lock
 from apps.sim_change.services.transitions import TransitionError, open_case
 
 from .helpers import S, TEST_KEYS, Staff, make_line, make_sim, make_user, to_stock_reserved
@@ -37,6 +38,21 @@ class AuthoriseSwapTests(TestCase):
         with self.assertRaises(TransitionError) as ctx:
             commands.authorise_swap(self.case, authoriser=self.staff.authoriser)
         self.assertEqual(ctx.exception.code, "SWAPS_PAUSED")
+        self.assertFalse(ProviderCommand.objects.exists())
+
+    def test_lost_line_lock_blocks_authorisation(self):
+        # Execution path (Change plan V1.1 B2): no swap without the line's lock.
+        line_lock.release(self.case.line, str(self.case.uuid), reason="test")
+        with self.assertRaises(TransitionError) as ctx:
+            commands.authorise_swap(self.case, authoriser=self.staff.authoriser)
+        self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("LINE_LOCK_NOT_HELD", 409))
+        self.assertFalse(ProviderCommand.objects.exists())
+
+    def test_open_transfer_blocks_authorisation(self):
+        PortRequest.objects.create(line=self.case.line, code_type="PAC", portability_msisdn="447700900999")
+        with self.assertRaises(TransitionError) as ctx:
+            commands.authorise_swap(self.case, authoriser=self.staff.authoriser)
+        self.assertEqual(ctx.exception.code, "PORT_IN_PROGRESS")
         self.assertFalse(ProviderCommand.objects.exists())
 
     def test_only_reserved_cases_can_be_authorised(self):

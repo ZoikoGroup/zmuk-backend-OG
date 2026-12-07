@@ -48,6 +48,7 @@ class Line(models.Model):
     class Source(models.TextChoices):
         ADD_LINE = "add_line", "Added from account"
         LEGACY_CLAIM = "legacy_claim", "Claimed existing SIM"
+        MAIN_CHECKOUT = "main_checkout", "Bought on the website (checkout)"
 
     # Statuses that still occupy a slot against MAX_CONSUMER_LINES.
     CAPACITY_STATUSES = (Status.PENDING_ACTIVATION, Status.ACTIVE, Status.SUSPENDED)
@@ -68,6 +69,10 @@ class Line(models.Model):
         max_length=24, choices=Status.choices, default=Status.PENDING_ACTIVATION, db_index=True
     )
     source = models.CharField(max_length=16, choices=Source.choices, default=Source.ADD_LINE)
+    # For website-checkout lines: the checkout payment's order reference (CHK-…).
+    source_reference = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # The customer's own label, e.g. "Sam's phone" (set via PATCH lines/<id>/nickname/).
+    nickname = models.CharField(max_length=30, blank=True, default="")
 
     current_msisdn = models.CharField(max_length=24, blank=True, default="", db_index=True)
     original_msisdn = models.CharField(max_length=24, blank=True, default="")
@@ -88,6 +93,13 @@ class Line(models.Model):
                 condition=Q(status__in=["pending_activation", "active", "suspended"]),
                 name="add_line_one_live_line_per_sim",
             ),
+            # A website-checkout subscription becomes a line once, ever: a
+            # retry or a repeated event can never create a second one, even
+            # after the first was terminated (Change plan V1.1 gate 01).
+            models.UniqueConstraint(
+                fields=["sim", "source_reference"], condition=Q(source="main_checkout"),
+                name="add_line_one_line_per_checkout_sim",
+            ),
         ]
 
     def __str__(self):
@@ -105,6 +117,11 @@ class CapacityHold(models.Model):
     payment succeeds `expires_at` is cleared so the slot is held until
     fulfilment creates the `Line`, at which point the hold is CONSUMED (the
     line itself then counts). Failed payment, cancellation or expiry RELEASE it.
+
+    Website checkout (five-line limit addendum, 3 Dec 2026) takes one hold per
+    SIM line in the basket, all tagged with the checkout's `CHK-…` reference in
+    `checkout_reference`. Add a New Number holds leave it blank and are linked
+    from `AddLineOrder.hold` instead.
     """
 
     class Status(models.TextChoices):
@@ -122,6 +139,12 @@ class CapacityHold(models.Model):
     # Null while held means "paid, held until fulfilment" — never auto-expires.
     expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     release_reason = models.CharField(max_length=64, blank=True, default="")
+    # Website checkout order reference (CHK-…); blank for Add a New Number.
+    checkout_reference = models.CharField(max_length=24, blank=True, default="", db_index=True)
+    # The line that used this slot (set when the hold is CONSUMED).
+    consumed_by = models.ForeignKey(
+        Line, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

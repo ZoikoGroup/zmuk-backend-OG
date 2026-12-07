@@ -21,6 +21,11 @@ logger = logging.getLogger("apps.add_line")
 
 order_paid = Signal()
 line_created = Signal()
+# line_activated(sender, line): a line has just become ACTIVE because
+# Transatel confirmed the subscriber live (Add a New Number fulfilment or a
+# website-checkout read-back). Sent inside the activating transaction.
+# Used by apps.line_ledger to prove the line's start date (CTO V1.2 5.2).
+line_activated = Signal()
 # charge_event(sender=None, event): a verified Stripe charge.refunded /
 # charge.dispute.* webhook event (refunds and chargebacks after payment).
 charge_event = Signal()

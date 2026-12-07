@@ -16,8 +16,9 @@ from rest_framework.permissions import AllowAny
 from rest_framework import status
 from .serializers import BqOrderSerializer
 from .models import BqOrder, CheckoutPayment, StripeWebhookEvent
-from . import payment_verification, sim_fulfilment
+from . import line_cap, payment_verification, sim_fulfilment
 from .pricing import CheckoutError, money, price_cart
+from apps.add_line.services import capacity
 from apps.coupons.models import Coupon, CouponUsage
 from apps.payment_methods import services as payment_methods
 from apps.payment_methods.models import PaymentMethodSetup
@@ -196,6 +197,16 @@ class CheckoutCreateIntentView(APIView):
     Prices, the coupon discount and the total are worked out on the server
     (apps/orders/pricing.py). `total` is what the customer saw: if it differs
     from ours we refuse with 409 PRICE_CHANGED and nothing is charged.
+
+    Five-line account limit (apps/orders/line_cap.py, when switched on): a
+    logged-in buyer's plan lines are checked and reserved before any payment.
+    A basket that doesn't fit is refused as a whole with 409
+    { code: "LINE_LIMIT_EXCEEDED", message, limit, occupied, remaining, requested }
+    and nothing is created or charged; the customer edits the basket and retries.
+    Guests: an eSIM (or a plan line that isn't clearly a physical SIM) in the
+    basket → 401 LOGIN_REQUIRED { reason: "esim" } — on unless explicitly
+    switched off (CTO V1.4 §6.1, fails closed). When switched on, more than 5
+    SIM lines in one guest order → 409 GUEST_LINE_LIMIT_EXCEEDED { limit, requested }.
     """
     permission_classes = [AllowAny]
 
@@ -248,6 +259,20 @@ class CheckoutCreateIntentView(APIView):
         except payment_methods.PaymentMethodError as exc:
             return Response({"error": exc.message, "code": exc.code, "message": exc.message}, status=exc.status)
 
+        # Five-line account limit (CTO addendum 3 Dec 2026): check and reserve
+        # the whole basket before any order row or Stripe payment exists.
+        order_ref = CheckoutPayment.new_order_ref()
+        try:
+            line_cap.check_guest_basket(request.user, priced.lines)
+        except line_cap.GuestBasketRefused as exc:
+            return Response(exc.as_dict(), status=exc.http_status)
+        try:
+            reserved = line_cap.reserve(request.user, priced.lines, order_ref)
+        except line_cap.LineLimitExceeded as exc:
+            # Audited, not emailed (CTO V1.4 §6.2); unusual volume escalates.
+            capacity.record_refusal(request.user, capacity.ROUTE_WEBSITE_CHECKOUT, exc.usage, exc.requested)
+            return Response(exc.as_dict(), status=status.HTTP_409_CONFLICT)
+
         billing = data.get("billingAddress") or {}
         email = (billing.get("email") or "").strip()
 
@@ -269,19 +294,27 @@ class CheckoutCreateIntentView(APIView):
         for key in ("couponCode", "coupon_code", "paymentMethodId", "saveCard", "saveCardConsentVersion"):
             payload.pop(key, None)
 
-        payment = CheckoutPayment.objects.create(
-            email=email,
-            user=request.user if request.user.is_authenticated else None,
-            amount_pence=int(priced.total * 100),
-            currency="gbp",
-            payload=payload,
-            saved_payment_method=card_plan.payment_method if card_plan else None,
-        )
+        try:
+            payment = CheckoutPayment.objects.create(
+                order_ref=order_ref,
+                email=email,
+                user=request.user if request.user.is_authenticated else None,
+                amount_pence=int(priced.total * 100),
+                currency="gbp",
+                payload=payload,
+                saved_payment_method=card_plan.payment_method if card_plan else None,
+            )
+        except Exception:
+            if reserved:
+                line_cap.release(order_ref, "order_not_created")
+            raise
 
         key = getattr(settings, "STRIPE_SECRET_KEY", "") or ""
         if not key:
             payment.status = CheckoutPayment.STATUS_FAILED
             payment.save(update_fields=["status"])
+            if reserved:
+                line_cap.release(order_ref, "payments_not_configured")
             return Response({"error": "Payments are not configured."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         stripe.api_key = key
@@ -298,6 +331,10 @@ class CheckoutCreateIntentView(APIView):
         except Exception as exc:
             payment.status = CheckoutPayment.STATUS_FAILED
             payment.save(update_fields=["status"])
+            if reserved:
+                # The browser never gets a client secret, so nothing can be
+                # paid on this checkout: its slots can safely go back.
+                line_cap.release(order_ref, "payment_not_started")
             logger.exception("Checkout PaymentIntent creation failed for %s", payment.order_ref)
             return Response({"error": f"Payment initialization failed: {exc}"}, status=status.HTTP_502_BAD_GATEWAY)
 
@@ -506,7 +543,7 @@ def checkout_webhook(request):
         return JsonResponse({"received": True, "duplicate": True})
 
     ref = ""
-    if etype in ("payment_intent.succeeded", "payment_intent.payment_failed"):
+    if etype in ("payment_intent.succeeded", "payment_intent.payment_failed", "payment_intent.canceled"):
         intent = event["data"]["object"]
         ref = (intent.get("metadata") or {}).get("order_ref") or ""
         payment = CheckoutPayment.objects.filter(order_ref=ref).first() if ref else None
@@ -528,9 +565,24 @@ def checkout_webhook(request):
                 # "Save this card" ticked at checkout: no-op for any other payment.
                 payment_methods.save_from_payment_safely(intent)
 
-        elif payment is not None and payment.status == CheckoutPayment.STATUS_PENDING:
-            payment.status = CheckoutPayment.STATUS_FAILED
-            payment.save(update_fields=["status", "updated_at"])
+        elif payment is not None and etype == "payment_intent.payment_failed":
+            if payment.status == CheckoutPayment.STATUS_PENDING:
+                payment.status = CheckoutPayment.STATUS_FAILED
+                payment.save(update_fields=["status", "updated_at"])
+            # Line slots are kept: a failed attempt is not final (the customer
+            # can retry on the same payment with another card). They lapse on
+            # expiry.
+
+        elif (payment is not None and etype == "payment_intent.canceled"
+              and payment.status != CheckoutPayment.STATUS_PAID):
+            # The event is only a prompt (CTO V1.4 §04): Stripe is asked about
+            # the pinned payment, and only a confirmed cancellation marks the
+            # order failed and gives its line slots back (in one locked step).
+            try:
+                line_cap.on_payment_cancelled(payment)
+            except payment_verification.StripeUnavailable:
+                logger.warning("Checkout webhook for %s: Stripe unavailable, asking Stripe to retry", ref)
+                return HttpResponse("Payment check unavailable, retry later", status=503)
 
     if event_id:
         StripeWebhookEvent.objects.get_or_create(

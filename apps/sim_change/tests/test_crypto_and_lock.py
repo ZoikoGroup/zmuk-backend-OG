@@ -1,6 +1,7 @@
 from django.db import transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 
+from apps.add_line.models import PortRequest
 from apps.sim_change.models import LineOperationLock
 from apps.sim_change.services import crypto, line_lock
 
@@ -70,6 +71,53 @@ class LineLockTests(TestCase):
         with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
             line_lock.acquire(self.line, "suspension", "ref-2")
         self.assertEqual(ctx.exception.code, "LINE_OPERATION_IN_PROGRESS")
+
+    def test_plan_change_and_sim_change_exclude_each_other(self):
+        with transaction.atomic():
+            line_lock.acquire(self.line, LineOperationLock.Operation.PLAN_CHANGE, "CH-1")
+        with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
+            line_lock.acquire(self.line, LineOperationLock.Operation.SIM_TYPE_CHANGE, "case-1")
+        self.assertEqual((ctx.exception.code, ctx.exception.operation), ("LINE_OPERATION_IN_PROGRESS", "plan_change"))
+        # A useful reason and an escalation route (V1.1 B2).
+        self.assertIn("plan change", ctx.exception.message)
+        self.assertIn("contact our support team", ctx.exception.message)
+
+    def test_open_transfer_blocks_any_operation(self):
+        PortRequest.objects.create(line=self.line, code_type="PAC", portability_msisdn="447700900999")
+        with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
+            line_lock.acquire(self.line, LineOperationLock.Operation.PLAN_CHANGE, "CH-1")
+        self.assertEqual((ctx.exception.code, ctx.exception.operation), ("PORT_IN_PROGRESS", "port"))
+        self.assertIn("contact our support team", ctx.exception.message)
+
+    def test_verify_held(self):
+        with transaction.atomic():
+            line_lock.acquire(self.line, "plan_change", "CH-1")
+            self.assertEqual(line_lock.verify_held(self.line, "plan_change", "CH-1").reference, "CH-1")
+        with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
+            line_lock.verify_held(self.line, "sim_type_change", "case-1")  # someone else holds it
+        self.assertEqual(ctx.exception.code, "LINE_OPERATION_IN_PROGRESS")
+        line_lock.release(self.line, "CH-1")
+        with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
+            line_lock.verify_held(self.line, "plan_change", "CH-1")  # released
+        self.assertEqual(ctx.exception.code, "LINE_LOCK_NOT_HELD")
+
+    def test_verify_held_refuses_when_transfer_appeared(self):
+        with transaction.atomic():
+            line_lock.acquire(self.line, "plan_change", "CH-1")
+        PortRequest.objects.create(line=self.line, code_type="PAC", portability_msisdn="447700900999")
+        with self.assertRaises(line_lock.LineBusy) as ctx, transaction.atomic():
+            line_lock.verify_held(self.line, "plan_change", "CH-1")
+        self.assertEqual(ctx.exception.code, "PORT_IN_PROGRESS")
+
+    def test_blocking_lock_and_rollback_switch(self):
+        with transaction.atomic():
+            self.assertIsNone(line_lock.blocking_lock(self.line))
+            line_lock.acquire(self.line, "plan_change", "CH-1")
+            self.assertEqual(line_lock.blocking_lock(self.line).reference, "CH-1")
+            with override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT="INC-42"):
+                self.assertIsNone(line_lock.blocking_lock(self.line))
+            with override_settings(LINE_LOCK_ENFORCE_ON_PORTS=False, LINE_LOCK_PORT_BYPASS_INCIDENT=""):
+                self.assertEqual(line_lock.blocking_lock(self.line).reference, "CH-1")
 
     def test_release_then_reacquire(self):
         with transaction.atomic():

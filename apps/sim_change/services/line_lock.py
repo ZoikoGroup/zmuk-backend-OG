@@ -1,18 +1,34 @@
-"""One line-changing operation per line at a time (CTO response §4.1).
+"""One line-changing operation per line at a time (CTO response §4.1,
+Change plan V1.1 B2).
 
-`acquire` must run inside a transaction. It locks the `Line` row first, so
-two requests for the same line queue up instead of racing, then refuses if:
+One lock covers SIM type change, plan change and PAC/STAC transfers:
 
-* another operation already holds the line's lock, or
-* the line has a number transfer (PAC/STAC) still in progress.
+* SIM type and plan changes hold a `LineOperationLock` row while open.
+* A number transfer doesn't hold a row: an open `PortRequest` already marks
+  the line as busy (add_line keeps its own one-open-transfer rule).
+
+Every path that starts or carries out one of these locks the `Line` row
+first (SELECT … FOR UPDATE), so two requests for the same line queue up
+instead of racing:
+
+* `acquire` (validation, operations) refuses if another lock is held or a
+  transfer is open.
+* `verify_held` (execution, operations) re-checks just before a supplier
+  action that this operation still holds the lock.
+* `blocking_lock` (validation and execution, transfers) is what the add_line
+  transfer code calls before it creates or sends a PAC/STAC.
 
 The partial unique constraint on `LineOperationLock` is the final guard if
 anything slips past the checks.
 
-Number transfers keep their own one-open-request rule in add_line; they are
-checked here so a SIM change never starts mid-port.
+Conflicts carry a customer-safe reason and a way to get help. The transfer
+side can be switched off with LINE_LOCK_ENFORCE_ON_PORTS (rollback).
 """
 
+import logging
+from datetime import timedelta
+
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
@@ -20,13 +36,63 @@ from apps.add_line.models import Line, PortRequest
 
 from ..models import LineOperationLock
 
+logger = logging.getLogger("apps.sim_change")
+
+SUPPORT_ROUTE = "You can try again once it has finished, or contact our support team if you need help."
+
+PORT_IN_PROGRESS_MESSAGE = f"A number transfer is in progress on this number. {SUPPORT_ROUTE}"
+
 
 class LineBusy(Exception):
     """The line is in the middle of another operation."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, operation: str = ""):
         super().__init__(message)
         self.code = code
+        self.message = message
+        # What is holding the line (a LineOperationLock operation or "port").
+        self.operation = operation
+
+
+_CUSTOMER_LABELS = {
+    LineOperationLock.Operation.SIM_TYPE_CHANGE: "SIM type change",
+    LineOperationLock.Operation.PLAN_CHANGE: "plan change",
+    LineOperationLock.Operation.SIM_REPLACEMENT: "SIM replacement",
+    LineOperationLock.Operation.SUSPENSION: "suspension",
+    "port": "number transfer",
+}
+
+
+def operation_label(operation: str) -> str:
+    """Customer wording for what is holding the line, e.g. "plan change"."""
+    return _CUSTOMER_LABELS.get(operation, "change")
+
+
+def conflict_message(operation: str) -> str:
+    return f"A {operation_label(operation)} is already in progress on this number. {SUPPORT_ROUTE}"
+
+
+def busy_from_lock(lock: LineOperationLock) -> LineBusy:
+    return LineBusy("LINE_OPERATION_IN_PROGRESS", conflict_message(lock.operation), lock.operation)
+
+
+def ports_enforced() -> bool:
+    """Whether transfers must respect the lock (default yes).
+
+    Emergency bypass only (V1.2 §03): LINE_LOCK_ENFORCE_ON_PORTS=False AND
+    LINE_LOCK_PORT_BYPASS_INCIDENT set to the incident reference that holds
+    the Security / Network Ops authorisation. Without an incident reference
+    the switch is ignored and the lock stays on. Every bypass is logged.
+    """
+    if getattr(settings, "LINE_LOCK_ENFORCE_ON_PORTS", True):
+        return True
+    incident = (getattr(settings, "LINE_LOCK_PORT_BYPASS_INCIDENT", "") or "").strip()
+    if not incident:
+        logger.error("LINE_LOCK_ENFORCE_ON_PORTS is off but LINE_LOCK_PORT_BYPASS_INCIDENT is empty: "
+                     "the transfer lock check stays ON")
+        return True
+    logger.warning("Transfer line-lock check BYPASSED under incident %s", incident[:64])
+    return False
 
 
 def lock_line_row(line_id) -> Line:
@@ -42,25 +108,67 @@ def open_port_request(line) -> PortRequest | None:
     return line.port_requests.exclude(status__in=PortRequest.TERMINAL_STATUSES).first()
 
 
+def _require_atomic(name: str):
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError(f"line_lock.{name} must run inside transaction.atomic()")
+
+
 def acquire(line, operation: str, reference: str) -> LineOperationLock:
     """Take the line's lock for `operation`. Raises LineBusy if it's taken."""
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError("line_lock.acquire must run inside transaction.atomic()")
+    _require_atomic("acquire")
 
     line = lock_line_row(line.pk)
     held = current_lock(line)
     if held is not None:
         if held.operation == operation and held.reference == str(reference):
             return held  # same holder asking again (idempotent)
-        raise LineBusy("LINE_OPERATION_IN_PROGRESS", "Another change is already in progress on this line.")
+        raise busy_from_lock(held)
     if open_port_request(line) is not None:
-        raise LineBusy("PORT_IN_PROGRESS", "A number transfer is in progress on this line.")
+        raise LineBusy("PORT_IN_PROGRESS", PORT_IN_PROGRESS_MESSAGE, "port")
 
     try:
         with transaction.atomic():
             return LineOperationLock.objects.create(line=line, operation=operation, reference=str(reference))
     except IntegrityError as exc:
-        raise LineBusy("LINE_OPERATION_IN_PROGRESS", "Another change is already in progress on this line.") from exc
+        raise LineBusy("LINE_OPERATION_IN_PROGRESS", conflict_message(""), "") from exc
+
+
+def verify_held(line, operation: str, reference: str) -> LineOperationLock:
+    """Execution-path check: this operation must still hold the line's lock.
+
+    Call inside the transaction that records a supplier action. Raises
+    LineBusy if the lock was released or taken by something else, or if a
+    number transfer has appeared on the line.
+    """
+    _require_atomic("verify_held")
+
+    line = lock_line_row(line.pk)
+    held = current_lock(line)
+    if held is None or held.operation != operation or held.reference != str(reference):
+        if held is not None:
+            raise busy_from_lock(held)
+        raise LineBusy(
+            "LINE_LOCK_NOT_HELD",
+            "This change no longer holds the line, so nothing was sent. Check the line before continuing.",
+            operation,
+        )
+    if open_port_request(line) is not None:
+        raise LineBusy("PORT_IN_PROGRESS", PORT_IN_PROGRESS_MESSAGE, "port")
+    return held
+
+
+def blocking_lock(line) -> LineOperationLock | None:
+    """For the transfer code: the lock that stops a PAC/STAC on this line, if any.
+
+    Locks the line row first, so call it inside the transaction that creates
+    or sends the transfer. Returns None when nothing blocks it, or when the
+    transfer side is switched off (LINE_LOCK_ENFORCE_ON_PORTS=False).
+    """
+    _require_atomic("blocking_lock")
+    if not ports_enforced():
+        return None
+    line = lock_line_row(line.pk)
+    return current_lock(line)
 
 
 def release(line, reference: str, reason: str = "") -> bool:
@@ -69,3 +177,77 @@ def release(line, reference: str, reason: str = "") -> bool:
         line=line, reference=str(reference), released_at__isnull=True,
     ).update(released_at=timezone.now(), release_reason=reason[:64])
     return bool(updated)
+
+
+# ── Stuck locks (V1.2 §03: safe timeout / recovery) ─────────────────────
+
+
+def _holder(lock):
+    """The change holding the lock, or None if it can't be found."""
+    if lock.operation == LineOperationLock.Operation.PLAN_CHANGE:
+        from apps.plan_change.models import PlanChangeRequest
+
+        return PlanChangeRequest.objects.filter(reference=lock.reference).first()
+    if lock.operation == LineOperationLock.Operation.SIM_TYPE_CHANGE:
+        from ..models import SimTypeChangeCase
+
+        return SimTypeChangeCase.objects.filter(uuid=lock.reference).first()
+    return None
+
+
+def stuck_reason(lock, now=None) -> str:
+    """Why this held lock looks stuck, or "" if it looks fine.
+
+    * Orphaned: the change holding it has finished (or can't be found) but
+      the lock was not released.
+    * No progress: the holder hasn't moved for LINE_LOCK_STALE_HOURS, except
+      a plan change that is simply SCHEDULED for a future effective date.
+    """
+    from apps.plan_change.models import PlanChangeRequest
+    from apps.plan_change.services.gate import uk_today
+
+    from ..models import SimTypeChangeCase
+
+    now = now or timezone.now()
+    holder = _holder(lock)
+    if holder is None:
+        return "the change holding the lock can't be found"
+    if isinstance(holder, PlanChangeRequest):
+        if holder.is_terminal:
+            return f"plan change {holder.reference} has ended ({holder.status}) but still holds the line"
+        if holder.status == PlanChangeRequest.Status.SCHEDULED and holder.effective_date > uk_today():
+            return ""
+    elif isinstance(holder, SimTypeChangeCase) and holder.status in SimTypeChangeCase.TERMINAL_STATUSES:
+        return f"SIM type change has ended ({holder.status}) but still holds the line"
+    hours = getattr(settings, "LINE_LOCK_STALE_HOURS", 72)
+    if holder.updated_at <= now - timedelta(hours=hours):
+        return f"no progress for more than {hours} hours"
+    return ""
+
+
+def alert_stuck_locks(now=None) -> int:
+    """Alert Operations once per stuck lock. Never releases a lock.
+
+    A stuck lock is resolved by finishing or cancelling its change through
+    that change's own queue (which releases it), because the change may
+    already have been made with the network. Returns how many were alerted.
+    """
+    from core.notify import notify_team_of_stuck_lock
+
+    now = now or timezone.now()
+    alerted = 0
+    for lock in LineOperationLock.objects.filter(released_at__isnull=True, stale_alerted_at__isnull=True) \
+            .select_related("line"):
+        reason = stuck_reason(lock, now)
+        if not reason:
+            continue
+        claimed = LineOperationLock.objects.filter(pk=lock.pk, stale_alerted_at__isnull=True) \
+            .update(stale_alerted_at=now)
+        if not claimed:
+            continue  # another run alerted it
+        held_hours = int((now - lock.acquired_at).total_seconds() // 3600)
+        logger.warning("Stuck line lock %s on line %s: %s", lock.reference, lock.line.uuid, reason)
+        notify_team_of_stuck_lock(str(lock.line.uuid), f"{operation_label(lock.operation)} ({reason})",
+                                  lock.reference, held_hours)
+        alerted += 1
+    return alerted

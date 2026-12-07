@@ -125,7 +125,7 @@ def _ensure_line(order: AddLineOrder, sim: Sim) -> Line:
     order.line = line
     order.save(update_fields=["line", "updated_at"])
     if order.hold_id:
-        capacity.consume_hold(order.hold)
+        capacity.consume_hold(order.hold, line)
     audit.record("line_created", line=line, order=order, after=line.status)
     signals.send(signals.line_created, sender=AddLineOrder, order=order, line=line)
     return line
@@ -138,6 +138,7 @@ def _mark_live(order: AddLineOrder, line: Line, sim_order: SimOrder):
     line.current_msisdn = line.current_msisdn or line.sim.msisdn
     line.save(update_fields=["status", "activated_at", "current_msisdn", "updated_at"])
     audit.record("line_activated", line=line, order=order, before=line_before, after=line.status)
+    signals.send(signals.line_activated, sender=AddLineOrder, line=line)
 
     order.fulfilment_status = Fulfilment.ACTIVATED
     order.save(update_fields=["fulfilment_status", "updated_at"])
