@@ -326,9 +326,8 @@ class ReceiptTests(ApiTestBase):
         case = set_fulfilment(case, "physical", "AWAITING_DISPATCH", source=SUP)
         self.case = set_fulfilment(case, "physical", "SHIPPED", source=SUP, carrier="DPD", tracking_reference="T1")
 
-    def post(self, iccid):
-        return self.client.post(self.url(f"sim-type-changes/{self.case.uuid}/confirm-receipt/"),
-                                {"iccid": iccid}, format="json")
+    def post(self, body):
+        return self.client.post(self.url(f"sim-type-changes/{self.case.uuid}/confirm-receipt/"), body, format="json")
 
     def test_shipped_case_shows_tracking_and_receipt_action(self):
         data = self.client.get(self.url(f"sim-type-changes/{self.case.uuid}/")).data
@@ -336,15 +335,24 @@ class ReceiptTests(ApiTestBase):
         self.assertIn("confirm_receipt", data["allowed_actions"])
         self.assertEqual(data["new_sim_last4"], self.case.new_sim.iccid[-4:])
 
-    def test_correct_iccid_confirms_receipt(self):
-        response = self.post(" ".join([self.case.new_sim.iccid[:10], self.case.new_sim.iccid[10:]]))
+    def test_explicit_confirmation_records_receipt(self):
+        """CT-004 V1.2 §5 C: signed-in confirmation, no ICCID typed in."""
+        response = self.post({"confirm": True})
         self.assertEqual((response.status_code, response.data["physical_fulfilment"]), (202, "RECEIPT_CONFIRMED"))
-
-    def test_wrong_iccid_attempts_are_limited(self):
-        for _ in range(4):
-            self.assertEqual(self.post("89440000000000099999").data["code"], "ICCID_MISMATCH")
-        self.assertEqual(self.post("89440000000000099999").data["code"], "ICCID_MISMATCH")
         self.case.refresh_from_db()
-        self.assertEqual(self.case.status, S.SUPPORT_REQUIRED)
-        response = self.post(self.case.new_sim.iccid)
-        self.assertEqual((response.status_code, response.data["code"]), (429, "RECEIPT_ATTEMPTS_EXCEEDED"))
+        self.assertEqual(self.case.receipt_confirmed_by, self.user)
+        self.assertNotIn(self.case.new_sim.iccid, str(response.data))
+
+    def test_iccid_alone_is_not_a_confirmation(self):
+        response = self.post({"iccid": self.case.new_sim.iccid})
+        self.assertEqual((response.status_code, response.data["code"]), (422, "CONFIRMATION_REQUIRED"))
+        self.case.refresh_from_db()
+        self.assertEqual(self.case.physical_fulfilment, "SHIPPED")
+
+    def test_recent_address_change_sends_confirmation_to_review(self):
+        from apps.security.models import AccountSecurityEvent
+
+        AccountSecurityEvent.objects.create(user=self.user, kind=AccountSecurityEvent.Kind.DELIVERY_ADDRESS_CHANGED)
+        response = self.post({"confirm": True})
+        self.assertEqual((response.status_code, response.data["status"]), (202, S.HOLD_REVIEW))
+        self.assertNotIn("confirm_receipt", response.data["allowed_actions"])

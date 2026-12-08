@@ -6,6 +6,9 @@ Follows the CTO Engineering Response v2.0 and Decision Addendum v2.1
 * `SimTypeChangeCase` is one request to move a line to the other SIM type.
   The number, plan, add-ons, allowance and billing stay the same; only the SIM
   changes, and only after the supplier confirms it (v2.0 §4.1).
+  Since CT-004 (CTO Decision v1.1 Q7) the same case also carries a same-type
+  SIM REPLACEMENT (`case_kind`), with a `replacement_reason`, the same
+  lifecycle, locks, stock, maker-checker and supplier read-back.
 * One primary lifecycle (`status`) for both directions. Physical delivery and
   eSIM installation are tracked separately in `physical_fulfilment` and
   `esim_fulfilment` (v2.1 B1). Supplier binding, installation access and
@@ -49,17 +52,64 @@ def tenant_field():
     return models.CharField(max_length=16, default=current_tenant, editable=False, db_index=True)
 
 
+class CaseKind(models.TextChoices):
+    """What a case does (CT-004 CTO Decision v1.1 Q7).
+
+    * TYPE_CHANGE: CT-005, physical SIM <-> eSIM (cross-format).
+    * REPLACEMENT: CT-004, a new SIM of the SAME type on the same line
+      (physical -> physical, eSIM -> eSIM). Number, plan and billing unchanged.
+    """
+
+    TYPE_CHANGE = "TYPE_CHANGE", "SIM type change (CT-005)"
+    REPLACEMENT = "REPLACEMENT", "SIM replacement (CT-004)"
+
+
+class ReplacementReason(models.TextChoices):
+    """Why a replacement was asked for (CT-004 spec §03). Blank for type changes."""
+
+    DAMAGED = "damaged", "Damaged / not working"
+    LOST = "lost", "Lost SIM"
+    STOLEN = "stolen", "Stolen SIM / phone"
+    DELETED_ESIM = "deleted_esim", "Deleted eSIM"
+    OTHER = "other", "Other (assisted only)"
+
+
 class Direction(models.TextChoices):
     PSIM_TO_ESIM = "psim_to_esim", "Physical SIM to eSIM"
     ESIM_TO_PSIM = "esim_to_psim", "eSIM to physical SIM"
+    # Same-type replacement (CT-004).
+    PSIM_TO_PSIM = "psim_to_psim", "Physical SIM to new physical SIM"
+    ESIM_TO_ESIM = "esim_to_esim", "eSIM to new eSIM"
 
     @classmethod
     def for_types(cls, from_type: str, to_type: str) -> "Direction":
+        """Direction of a SIM TYPE CHANGE. Same type is not a type change."""
         if from_type == SimType.PSIM and to_type == SimType.ESIM:
             return cls.PSIM_TO_ESIM
         if from_type == SimType.ESIM and to_type == SimType.PSIM:
             return cls.ESIM_TO_PSIM
         raise ValueError(f"no SIM type change from {from_type!r} to {to_type!r}")
+
+    @classmethod
+    def for_replacement(cls, sim_type: str) -> "Direction":
+        """Direction of a same-type REPLACEMENT."""
+        if sim_type == SimType.PSIM:
+            return cls.PSIM_TO_PSIM
+        if sim_type == SimType.ESIM:
+            return cls.ESIM_TO_ESIM
+        raise ValueError(f"no SIM replacement for SIM type {sim_type!r}")
+
+    @classmethod
+    def for_case(cls, kind: str, from_type: str, to_type: str) -> "Direction":
+        if kind == CaseKind.REPLACEMENT:
+            if from_type != to_type:
+                raise ValueError("a replacement keeps the same SIM type")
+            return cls.for_replacement(from_type)
+        return cls.for_types(from_type, to_type)
+
+
+TYPE_CHANGE_DIRECTIONS = (Direction.PSIM_TO_ESIM, Direction.ESIM_TO_PSIM)
+REPLACEMENT_DIRECTIONS = (Direction.PSIM_TO_PSIM, Direction.ESIM_TO_ESIM)
 
 
 class StatusSource(models.TextChoices):
@@ -124,6 +174,10 @@ class SimTypeChangeCase(models.Model):
         # Exceptions
         HOLD_FRAUD = "HOLD_FRAUD", "On hold: fraud review"
         HOLD_CUSTOMER = "HOLD_CUSTOMER", "On hold: waiting for customer"
+        # Enhanced review of a physical SIM handover: missing or mismatched
+        # courier evidence, recent address change, fraud flag (CT-004 V1.2 §5 D).
+        # Leaving it needs two different staff (shared receipt check).
+        HOLD_REVIEW = "HOLD_REVIEW", "On hold: enhanced review"
         SUPPORT_REQUIRED = "SUPPORT_REQUIRED", "Support required"
         RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED", "Supplier status being checked"
         FAILED = "FAILED", "Failed"
@@ -132,6 +186,7 @@ class SimTypeChangeCase(models.Model):
     TERMINAL_STATUSES = (Status.CLOSED, Status.FAILED, Status.CANCELLED)
     HOLD_STATUSES = (
         Status.HOLD_FRAUD, Status.HOLD_CUSTOMER, Status.SUPPORT_REQUIRED, Status.RECONCILIATION_REQUIRED,
+        Status.HOLD_REVIEW,
     )
 
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -142,6 +197,11 @@ class SimTypeChangeCase(models.Model):
     line = models.ForeignKey(
         "add_line.Line", on_delete=models.PROTECT, related_name="sim_type_changes"
     )
+    case_kind = models.CharField(
+        max_length=16, choices=CaseKind.choices, default=CaseKind.TYPE_CHANGE, db_index=True,
+    )
+    # Replacements only; blank for type changes (enforced by a constraint).
+    replacement_reason = models.CharField(max_length=16, choices=ReplacementReason.choices, blank=True, default="")
     direction = models.CharField(max_length=16, choices=Direction.choices)
     from_type = models.CharField(max_length=4, choices=SimType.choices)
     to_type = models.CharField(max_length=4, choices=SimType.choices)
@@ -176,6 +236,12 @@ class SimTypeChangeCase(models.Model):
     dispatched_at = models.DateTimeField(null=True, blank=True)
     dispatch_source = models.CharField(max_length=32, blank=True, default="")
     dispatched_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    # Signed-in customer's confirmation that the case-linked parcel arrived
+    # (CT-004 V1.2 §5 C). One input to the shared receipt check, not proof alone.
+    receipt_confirmed_at = models.DateTimeField(null=True, blank=True)
+    receipt_confirmed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
 
@@ -236,6 +302,7 @@ class SimTypeChangeCase(models.Model):
             ("manage_stock", "Can reserve and quarantine Swap SIMs"),
             ("review_fraud", "Can review fraud holds and delivery address reviews"),
             ("manage_cases", "Can cancel requests and release support holds"),
+            ("check_courier", "Can record a check of the courier's tracking record"),
         ]
         constraints = [
             # One open case per line.
@@ -250,9 +317,23 @@ class SimTypeChangeCase(models.Model):
                 condition=Q(new_sim__isnull=False) & ~Q(status__in=["CLOSED", "FAILED", "CANCELLED"]),
                 name="sim_change_one_open_case_per_new_sim",
             ),
+            # A type change moves to the other type; a replacement keeps it
+            # (replaces the old `sim_change_types_differ`, CT-004 v1.1 Q7).
             models.CheckConstraint(
-                condition=~Q(from_type=models.F("to_type")),
-                name="sim_change_types_differ",
+                condition=(
+                    Q(case_kind="TYPE_CHANGE") & ~Q(from_type=models.F("to_type"))
+                    & Q(direction__in=["psim_to_esim", "esim_to_psim"])
+                ) | (
+                    Q(case_kind="REPLACEMENT") & Q(from_type=models.F("to_type"))
+                    & Q(direction__in=["psim_to_psim", "esim_to_esim"])
+                ),
+                name="sim_change_kind_matches_types",
+            ),
+            # Only replacements carry a reason, and every replacement has one.
+            models.CheckConstraint(
+                condition=(Q(case_kind="TYPE_CHANGE") & Q(replacement_reason=""))
+                | (Q(case_kind="REPLACEMENT") & ~Q(replacement_reason="")),
+                name="sim_change_reason_only_for_replacement",
             ),
         ]
 
@@ -262,6 +343,24 @@ class SimTypeChangeCase(models.Model):
     @property
     def is_open(self) -> bool:
         return self.status not in self.TERMINAL_STATUSES
+
+    @property
+    def is_replacement(self) -> bool:
+        return self.case_kind == CaseKind.REPLACEMENT
+
+    @property
+    def step_up_purpose(self) -> str:
+        """The StepUpGrant purpose that verifies this kind of case."""
+        if self.is_replacement:
+            return StepUpGrant.Purpose.SIM_REPLACEMENT
+        return StepUpGrant.Purpose.SIM_TYPE_CHANGE
+
+    @property
+    def lock_operation(self) -> str:
+        """The LineOperationLock operation this kind of case holds."""
+        if self.is_replacement:
+            return LineOperationLock.Operation.SIM_REPLACEMENT
+        return LineOperationLock.Operation.SIM_TYPE_CHANGE
 
     @property
     def supplier_submitted(self) -> bool:
@@ -319,6 +418,7 @@ class StepUpGrant(models.Model):
 
     class Purpose(models.TextChoices):
         SIM_TYPE_CHANGE = "sim_type_change", "SIM type change"
+        SIM_REPLACEMENT = "sim_replacement", "SIM replacement (CT-004)"
         ESIM_INSTALL_ACCESS = "esim_install_access", "eSIM install access"
 
     class Method(models.TextChoices):
@@ -549,6 +649,96 @@ class SwapSimStock(models.Model):
         return f"swap {self.sim_format} …{self.sim.iccid[-4:]} · {self.status}"
 
 
+class CourierCheck(models.Model):
+    """A named staff member's check of the courier's ACTUAL tracking record
+    (CT-004 Final Clarification V1.2 §5 B; applies to CT-004 and CT-005).
+
+    Not a copy of what staff typed at dispatch: the checker reads the
+    courier's own record and states what it shows. Delivery to the address
+    corroborates; it doesn't prove who received the parcel. Append-only.
+    """
+
+    class Outcome(models.TextChoices):
+        DELIVERED = "DELIVERED", "Courier shows delivered"
+        IN_TRANSIT = "IN_TRANSIT", "Courier shows not delivered yet"
+        RETURNED = "RETURNED", "Courier shows returned / failed"
+        NOT_FOUND = "NOT_FOUND", "Tracking reference not found at courier"
+
+    tenant = tenant_field()
+    case = models.ForeignKey(SimTypeChangeCase, on_delete=models.PROTECT, related_name="courier_checks")
+    checked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    checked_at = models.DateTimeField(auto_now_add=True)
+    # What the checker looked up at the courier; must equal the case's tracking reference.
+    tracking_reference_checked = models.CharField(max_length=64)
+    outcome = models.CharField(max_length=12, choices=Outcome.choices)
+    # The courier's delivery postcode/area agrees with the approved delivery address.
+    destination_matches = models.BooleanField()
+    # Screenshot / ticket / courier proof-of-delivery reference. Required.
+    evidence_reference = models.CharField(max_length=128)
+    note = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-checked_at", "-id"]
+        verbose_name = "courier tracking check"
+
+    def __str__(self):
+        return f"{self.case_id} · {self.outcome} · {self.checked_at:%Y-%m-%d %H:%M}"
+
+
+class HandoverException(models.Model):
+    """Two-person exception for a physical SIM handover in HOLD_REVIEW
+    (CT-004 V1.2 §5 D: no one-person override).
+
+    One Security / Fraud member requests it with a documented reason and the
+    problems it covers; a DIFFERENT member approves it. It waives only the
+    problems listed in `covered_codes` (courier / risk problems); anything
+    new found later still blocks the swap. It never replaces the stock chain
+    or the customer's own confirmation.
+    """
+
+    class Method(models.TextChoices):
+        DOCUMENTED = "documented_exception", "Documented exception"
+        IN_PERSON = "in_person_possession", "Controlled in-person possession check"
+        ASSISTED = "assisted_possession", "Assisted possession check"
+
+    tenant = tenant_field()
+    case = models.ForeignKey(SimTypeChangeCase, on_delete=models.PROTECT, related_name="handover_exceptions")
+    method = models.CharField(max_length=24, choices=Method.choices)
+    reason = models.CharField(max_length=255)
+    evidence_reference = models.CharField(max_length=128, blank=True, default="")
+    covered_codes = models.JSONField(default=list)
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    requested_at = models.DateTimeField(auto_now_add=True)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    withdrawn_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-requested_at", "-id"]
+        verbose_name = "handover exception (two-person)"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(approved_by__isnull=True) | ~Q(approved_by=models.F("requested_by")),
+                name="sim_change_exception_two_people",
+            ),
+            # At most one exception waiting for approval per case.
+            models.UniqueConstraint(
+                fields=["case"], condition=Q(approved_at__isnull=True, withdrawn_at__isnull=True),
+                name="sim_change_one_pending_exception_per_case",
+            ),
+        ]
+
+    def __str__(self):
+        state = "approved" if self.approved_at else ("withdrawn" if self.withdrawn_at else "pending")
+        return f"{self.case_id} · {self.get_method_display()} · {state}"
+
+    @property
+    def is_active(self) -> bool:
+        return self.approved_at is not None and self.withdrawn_at is None
+
+
 class SimChangePlanEligibility(models.Model):
     """Which plans may change SIM type, per direction (Addendum v2.1 B5).
 
@@ -582,9 +772,18 @@ class SimChangePlanEligibility(models.Model):
         return f"{self.plan} v{self.version} ({'on' if self.enabled else 'off'})"
 
     def allows(self, direction: str) -> bool:
+        """Whether this plan allows a SIM TYPE CHANGE in `direction`.
+
+        Replacements don't use this matrix (CT-004 has its own eligibility);
+        any other direction is refused rather than guessed.
+        """
         if not self.enabled:
             return False
-        return self.psim_to_esim if direction == Direction.PSIM_TO_ESIM else self.esim_to_psim
+        if direction == Direction.PSIM_TO_ESIM:
+            return self.psim_to_esim
+        if direction == Direction.ESIM_TO_PSIM:
+            return self.esim_to_psim
+        return False
 
 
 class IdempotencyRecord(models.Model):
@@ -651,3 +850,212 @@ class LineOperationLock(models.Model):
     def __str__(self):
         state = "released" if self.released_at else "held"
         return f"{self.operation} lock on line {self.line_id} ({state})"
+
+
+# ── Lost / stolen SIM: security incident (CT-004 v1.1 Q2, V1.2 §2–§4) ────
+
+
+def _incident_reference() -> str:
+    return "SEC-" + uuid.uuid4().hex[:10].upper()
+
+
+class LineSecurityIncident(models.Model):
+    """A lost / stolen / suspected-fraud report on one line (CT-004).
+
+    Separate from the replacement case: the bar is protective and takes
+    priority over everything else on the line (v1.1 Q2). While an incident is
+    open the line is frozen: no plan change, SIM type change or number
+    transfer, only a SIM replacement (`services.line_lock`).
+
+    Bar: the report itself authorises it (customer or one agent, no second
+    approver); Network Ops records the manual Auriga bar; only a fresh
+    supplier read showing the line barred makes it BARRED. A timeout or
+    unclear read is BAR_UNCONFIRMED (escalate, never retry blindly); an
+    explicit supplier rejection is BAR_FAILED (staffed recovery).
+
+    Restore: never automatic. Security records a fresh step-up, a different
+    person authorises, a third person executes, and only a fresh read showing
+    the line active makes it RESTORED (V1.2 §4). Billing is not touched.
+    """
+
+    class Reason(models.TextChoices):
+        LOST = "lost", "Lost"
+        STOLEN = "stolen", "Stolen"
+        SUSPECTED_FRAUD = "suspected_fraud", "Suspected fraud / unauthorised use"
+
+    class Channel(models.TextChoices):
+        SELF_SERVICE = "self_service", "Customer (signed in)"
+        ASSISTED = "assisted", "Agent-assisted"
+
+    class Status(models.TextChoices):
+        REPORTED = "REPORTED", "Reported, bar not yet sent"
+        BAR_PENDING = "BAR_PENDING", "Bar sent, waiting for network confirmation"
+        BAR_UNCONFIRMED = "BAR_UNCONFIRMED", "Bar outcome unknown (escalated)"
+        BAR_FAILED = "BAR_FAILED", "Bar rejected by the network (staffed recovery)"
+        BARRED = "BARRED", "Barred (network confirmed)"
+        SWAPPED = "SWAPPED", "Replacement SIM bound (line still barred)"
+        RESTORE_PENDING = "RESTORE_PENDING", "Restore requested"
+        RESTORED = "RESTORED", "Restored (network confirmed)"
+        CLOSED = "CLOSED", "Closed"
+
+    # Statuses in which the line stays frozen.
+    FREEZING_STATUSES = (
+        Status.REPORTED, Status.BAR_PENDING, Status.BAR_UNCONFIRMED, Status.BAR_FAILED, Status.BARRED,
+        Status.SWAPPED, Status.RESTORE_PENDING,
+    )
+    CLOSED_STATUSES = (Status.RESTORED, Status.CLOSED)
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    reference = models.CharField(max_length=16, unique=True, default=_incident_reference, editable=False)
+    tenant = tenant_field()
+    line = models.ForeignKey("add_line.Line", on_delete=models.PROTECT, related_name="security_incidents")
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="security_incidents")
+    reported_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    report_channel = models.CharField(max_length=16, choices=Channel.choices)
+    reason = models.CharField(max_length=16, choices=Reason.choices)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.REPORTED, db_index=True)
+    version = models.PositiveIntegerField(default=1)
+    # Anti-abuse signals at report time: IP, user agent, flags. No secrets.
+    risk_signals = models.JSONField(default=dict, blank=True)
+    # The SIM that was on the line when it was reported.
+    reported_sim = models.ForeignKey(
+        "sims.Sim", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    replacement_case = models.ForeignKey(
+        SimTypeChangeCase, on_delete=models.PROTECT, null=True, blank=True, related_name="security_incidents"
+    )
+
+    # Last supplier read used to judge the bar / restore.
+    supplier_status = models.CharField(max_length=32, blank=True, default="")
+    supplier_correlation_id = models.CharField(max_length=128, blank=True, default="")
+    supplier_read_at = models.DateTimeField(null=True, blank=True)
+
+    # Restore (V1.2 §4): fresh step-up recorded by Security, then two more people.
+    restore_requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    restore_step_up = models.JSONField(default=dict, blank=True)  # method, policy_version, reference, verified_at
+    restore_from_status = models.CharField(max_length=16, blank=True, default="")
+
+    reported_at = models.DateTimeField(auto_now_add=True)
+    bar_sent_at = models.DateTimeField(null=True, blank=True)
+    barred_at = models.DateTimeField(null=True, blank=True)  # network confirmation time
+    swapped_at = models.DateTimeField(null=True, blank=True)
+    restore_requested_at = models.DateTimeField(null=True, blank=True)
+    restored_at = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-reported_at"]
+        verbose_name = "line security incident"
+        permissions = [
+            ("report_security_incident", "Can report a lost / stolen SIM for a customer and manage the bar"),
+            ("execute_bar", "Can record an executed Auriga emergency bar"),
+            ("request_restore", "Can request a restore after a fresh step-up"),
+            ("authorise_restore", "Can authorise a restore (second person)"),
+            ("execute_restore", "Can record an executed Auriga restore (third person)"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "line"],
+                condition=~Q(status__in=["RESTORED", "CLOSED"]),
+                name="sim_change_one_open_incident_per_line",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.reference} · {self.get_reason_display()} · {self.status}"
+
+    @property
+    def freezes_line(self) -> bool:
+        return self.status in self.FREEZING_STATUSES
+
+
+class LineSecurityIncidentEvent(models.Model):
+    """Append-only audit trail for a security incident."""
+
+    tenant = tenant_field()
+    incident = models.ForeignKey(LineSecurityIncident, on_delete=models.PROTECT, related_name="events")
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    kind = models.CharField(max_length=48)
+    status_before = models.CharField(max_length=16, blank=True, default="")
+    status_after = models.CharField(max_length=16, blank=True, default="")
+    version = models.PositiveIntegerField()
+    reason = models.CharField(max_length=255, blank=True, default="")
+    detail = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return f"{self.kind} {self.status_before}→{self.status_after} (v{self.version})"
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValueError("Security incident events are append-only")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Security incident events are append-only")
+
+
+class IncidentCommand(models.Model):
+    """One supplier action for a security incident: bar or restore (V1.2 §4).
+
+    Kept apart from the swap `ProviderCommand` on purpose: the three supplier
+    purposes (bar, swap, restore) are separate work items with separate rules.
+    Phase 1 is manual Auriga by Network Ops; no API writes. A timeout is
+    UNKNOWN, never FAILED: reconcile, never resend blindly.
+    """
+
+    class Operation(models.TextChoices):
+        SECURITY_BAR = "SECURITY_BAR", "Emergency bar"
+        SECURITY_RESTORE = "SECURITY_RESTORE", "Restore after bar"
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Authorised, not yet executed"
+        SENT = "SENT", "Executed in Auriga"
+        ACKNOWLEDGED = "ACKNOWLEDGED", "Confirmed by a supplier read"
+        UNKNOWN = "UNKNOWN", "Outcome unknown"
+        FAILED = "FAILED", "Rejected by the network"
+        CANCELLED = "CANCELLED", "Cancelled before execution"
+
+    OPEN_STATUSES = (Status.PENDING, Status.SENT, Status.UNKNOWN)
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    tenant = tenant_field()
+    incident = models.ForeignKey(LineSecurityIncident, on_delete=models.PROTECT, related_name="commands")
+    operation = models.CharField(max_length=20, choices=Operation.choices)
+    channel = models.CharField(max_length=16, choices=ProviderCommand.Channel.choices,
+                               default=ProviderCommand.Channel.MANUAL_AURIGA)
+    idempotency_key = models.CharField(max_length=128, unique=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True)
+    correlation_id = models.CharField(max_length=128, blank=True, default="")
+    ticket_reference = models.CharField(max_length=64, blank=True, default="")
+    last_error = models.JSONField(null=True, blank=True)
+    authorised_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    authorised_at = models.DateTimeField(auto_now_add=True)
+    executed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    executed_at = models.DateTimeField(null=True, blank=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident"],
+                condition=Q(status__in=["PENDING", "SENT", "UNKNOWN"]),
+                name="sim_change_one_open_command_per_incident",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.operation} · {self.status}"

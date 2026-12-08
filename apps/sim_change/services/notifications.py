@@ -5,6 +5,11 @@ Sent to the account email when a case:
 * is about to be swapped at the supplier (PROVIDER_PENDING) — pre-swap alert;
 * is confirmed by the supplier (SUPPLIER_BINDING_CONFIRMED) — post-swap alert;
 * is paused for security (HOLD_FRAUD).
+Replacement cases (CT-004) get the same alerts with replacement wording.
+
+Lost / stolen reports (`send_incident`): report received ("pending" copy),
+bar confirmed by the network ("confirmed" copy + billing note) and service
+restored, all with the Contact Us details.
 
 `transitions.transition` schedules these after the database change commits.
 Emails contain the masked number only — never ICCIDs, IMSIs or activation
@@ -29,7 +34,7 @@ from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
 from ..models import SimTypeChangeCase, SimTypeChangeEvent, StatusSource
-from .presenter import COPY, mask_msisdn
+from .presenter import CONTACT, COPY, INCIDENT_COPY, REPLACEMENT_COPY, _uk_time, mask_msisdn
 from .transitions import TransitionError
 
 logger = logging.getLogger("apps.sim_change")
@@ -64,6 +69,64 @@ NOTICES = {
         "heading": "We've paused your SIM change request",
         "body": [COPY["fraud"]],
         "report": False,
+    },
+}
+
+
+# Replacement cases (CT-004): same moments, replacement wording. A lost /
+# stolen SIM is barred, so "your current SIM remains in use" would be wrong.
+REPLACEMENT_NOTICES = {
+    S.VERIFY_REQUIRED: {
+        "kind": "received",
+        "subject": "We've received your replacement SIM request",
+        "heading": "We've received your replacement SIM request",
+        "body": [REPLACEMENT_COPY["accepted"]],
+        "report": True,
+    },
+    S.PROVIDER_PENDING: {
+        "kind": "pre_swap",
+        "subject": "Your replacement SIM is about to be connected",
+        "heading": "Your replacement SIM is about to be connected",
+        "body": ["We're about to move your number to your replacement SIM. Your old SIM will stop working and you "
+                 "may briefly lose service. Please keep another way to contact us."],
+        "report": True,
+    },
+    S.SUPPLIER_BINDING_CONFIRMED: {
+        "kind": "completed",
+        "subject": "Your number has moved to your replacement SIM",
+        "heading": "Your number has moved to your replacement SIM",
+        "body": [COPY["proven"]],
+        "report": True,
+    },
+    S.HOLD_FRAUD: {
+        "kind": "paused",
+        "subject": "We've paused your replacement SIM request",
+        "heading": "We've paused your replacement SIM request",
+        "body": [COPY["fraud"]],
+        "report": False,
+    },
+}
+STILL_BARRED = ("Your service stays barred after a lost or stolen report until we restore it with you securely. "
+                "We'll contact you to do this.")
+
+# Lost / stolen report (CT-004 V1.2 §2, §3, §5). Customer copy for "pending"
+# and "confirmed" is the CTO-approved wording.
+INCIDENT_NOTICES = {
+    "reported": {
+        "subject": "We've received your lost or stolen SIM report",
+        "heading": "We've received your lost or stolen SIM report",
+        "body": [INCIDENT_COPY["pending"],
+                 "If you didn't make this report, contact us straight away."],
+    },
+    "barred": {
+        "subject": "Your mobile service has been barred",
+        "heading": "Your mobile service has been barred",
+        "body": [INCIDENT_COPY["confirmed"], INCIDENT_COPY["billing"]],
+    },
+    "restored": {
+        "subject": "Your mobile service has been restored",
+        "heading": "Your mobile service has been restored",
+        "body": [INCIDENT_COPY["restored"], "If you didn't ask for this, contact us straight away."],
     },
 }
 
@@ -119,17 +182,23 @@ def _deliver(subject, context, recipient) -> bool:
 
 def send(case_id: int, status: str) -> bool:
     """Send the alert for `status` (called after commit). Records the outcome on the case."""
-    notice = NOTICES.get(status)
     case = SimTypeChangeCase.objects.select_related("owner", "line").filter(pk=case_id).first()
-    if notice is None or case is None:
+    if case is None:
         return False
+    notice = (REPLACEMENT_NOTICES if case.is_replacement else NOTICES).get(status)
+    if notice is None:
+        return False
+    body = list(notice["body"])
+    if (case.is_replacement and status == S.SUPPLIER_BINDING_CONFIRMED
+            and case.replacement_reason in ("lost", "stolen")):
+        body.append(STILL_BARRED)
     recipient = (case.owner.email or "").strip()
     delivered = False
     if recipient:
         delivered = _deliver(notice["subject"], {
             "first_name": case.owner.first_name or "there",
             "heading": notice["heading"],
-            "body": notice["body"],
+            "body": body,
             "msisdn_masked": mask_msisdn(case.line.current_msisdn),
             "direction": case.get_direction_display(),
             "reference": case.uuid.hex[:8].upper(),
@@ -141,6 +210,44 @@ def send(case_id: int, status: str) -> bool:
         status_source=StatusSource.SYSTEM, version=case.version,
         detail={"notice": notice["kind"], "to": mask_email(recipient), "reason": "" if recipient else "no email"},
     )
+    return delivered
+
+
+def send_incident(incident_id: int, kind: str) -> bool:
+    """Customer email for a lost / stolen report (called after commit). Never raises.
+
+    Goes to the account email, so a report made by someone else in the
+    customer's session is visible to the customer straight away.
+    """
+    from ..models import LineSecurityIncident
+
+    try:
+        notice = INCIDENT_NOTICES[kind]
+        incident = LineSecurityIncident.objects.select_related("owner", "line").get(pk=incident_id)
+    except (KeyError, LineSecurityIncident.DoesNotExist):
+        return False
+    body = [p.format(when=_uk_time(incident.barred_at)) if "{when}" in p else p for p in notice["body"]]
+    recipient = (incident.owner.email or "").strip()
+    delivered = False
+    if recipient:
+        delivered = _deliver(notice["subject"], {
+            "first_name": incident.owner.first_name or "there",
+            "heading": notice["heading"],
+            "body": body,
+            "msisdn_masked": mask_msisdn(incident.line.current_msisdn),
+            "direction": "",
+            "reference": incident.reference,
+            "report_url": "",
+            "contact": CONTACT,
+        }, recipient)
+    try:
+        incident.events.create(
+            tenant=incident.tenant, kind="notification_sent" if delivered else "notification_failed",
+            status_before=incident.status, status_after=incident.status, version=incident.version,
+            detail={"notice": kind, "to": mask_email(recipient), "reason": "" if recipient else "no email"},
+        )
+    except Exception:
+        logger.exception("Could not record the notification for incident %s", incident.reference)
     return delivered
 
 

@@ -6,14 +6,18 @@ There is deliberately no action that confirms a swap or marks service ready:
 only a supplier read can (CTO v2.0 §5, Addendum v2.1 acceptance test 5).
 """
 
+import uuid
 from dataclasses import dataclass
 from typing import Callable
 
 from django import forms
 
-from .models import EsimFulfilment, PhysicalFulfilment, ProviderCommand, SimTypeChangeCase, StepUpGrant, SwapSimStock
+from .models import (
+    CourierCheck, EsimFulfilment, HandoverException, IncidentCommand, LineSecurityIncident, PhysicalFulfilment,
+    ProviderCommand, ReplacementReason, SimTypeChangeCase, StepUpGrant, SwapSimStock,
+)
 from . import states
-from .services import address, esim_access, operations
+from .services import address, esim_access, incidents, operations
 
 S = SimTypeChangeCase.Status
 P = PhysicalFulfilment
@@ -67,6 +71,26 @@ class EsimAccessForm(forms.Form):
     )
 
 
+class CourierCheckForm(forms.Form):
+    tracking_reference_checked = forms.CharField(
+        max_length=64, label="Tracking reference you looked up",
+        help_text="Open the courier's own tracking page for this case's parcel. Don't copy what we recorded.",
+    )
+    outcome = forms.ChoiceField(choices=CourierCheck.Outcome.choices, label="What the courier's record shows")
+    destination_matches = forms.BooleanField(
+        required=False, label="Delivery destination matches the approved address",
+    )
+    evidence_reference = forms.CharField(max_length=128, help_text="Screenshot / proof-of-delivery / ticket reference.")
+    note = forms.CharField(max_length=255, required=False)
+
+
+class ExceptionRequestForm(forms.Form):
+    method = forms.ChoiceField(choices=HandoverException.Method.choices)
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=255,
+                             help_text="Why the handover is genuine despite the problems shown.")
+    evidence_reference = forms.CharField(max_length=128, required=False)
+
+
 class ExecuteForm(forms.Form):
     target_iccid = forms.CharField(max_length=32, label="ICCID of the SIM swapped in Auriga")
     ticket_reference = forms.CharField(max_length=64)
@@ -110,6 +134,22 @@ def _can_dispatch(c):
 
 def _can_authorise(c):
     return c.status == S.STOCK_RESERVED and (c.to_type == "esim" or c.physical_fulfilment == P.RECEIPT_CONFIRMED)
+
+
+def _can_check_courier(c):
+    return c.is_open and c.to_type == "psim" and c.physical_fulfilment in (P.SHIPPED, P.DELIVERED, P.RECEIPT_CONFIRMED)
+
+
+def _pending_exception(c):
+    return c.handover_exceptions.filter(approved_at__isnull=True, withdrawn_at__isnull=True).first()
+
+
+def _can_request_exception(c):
+    return c.status == S.HOLD_REVIEW and _pending_exception(c) is None
+
+
+def _can_approve_exception(c):
+    return c.status == S.HOLD_REVIEW and _pending_exception(c) is not None
 
 
 def _can_execute(c):
@@ -165,6 +205,30 @@ def _delivered(case, user, d):
 def _delivery_exception(case, user, d):
     operations.record_delivery_exception(case, actor=user, reason=d["note"])
     return "Delivery exception recorded."
+
+
+def _courier_check(case, user, d):
+    check = operations.record_courier_check(
+        case, actor=user, tracking_reference_checked=d["tracking_reference_checked"], outcome=d["outcome"],
+        destination_matches=d["destination_matches"], evidence_reference=d["evidence_reference"], note=d["note"],
+    )
+    case.refresh_from_db()
+    if case.status == S.HOLD_REVIEW:
+        return "Courier check recorded. It shows a problem, so the request is now in enhanced review."
+    return f"Courier check recorded ({check.get_outcome_display()})."
+
+
+def _request_exception(case, user, d):
+    exception = operations.request_handover_exception(
+        case, actor=user, method=d["method"], reason=d["reason"], evidence_reference=d["evidence_reference"],
+    )
+    return ("Exception requested for: " + ", ".join(exception.covered_codes)
+            + ". A different Security / Fraud colleague must approve it.")
+
+
+def _approve_exception(case, user, d):
+    operations.approve_handover_exception(_pending_exception(case), actor=user)
+    return "Exception approved by a second person; the request has resumed."
 
 
 def _authorise(case, user, d):
@@ -252,6 +316,12 @@ ACTIONS = [
     Action("delivery_exception", "Delivery problem (lost, returned...)", "fulfil",
            lambda c: c.is_open and c.physical_fulfilment in (P.AWAITING_DISPATCH, P.SHIPPED, P.DELIVERED),
            NoteForm, _delivery_exception),
+    Action("courier_check", "Record courier tracking check", "courier", _can_check_courier, CourierCheckForm,
+           _courier_check, shows_address=True),
+    Action("request_exception", "Handover exception: request (person 1 of 2)", "fraud", _can_request_exception,
+           ExceptionRequestForm, _request_exception),
+    Action("approve_exception", "Handover exception: approve (person 2 of 2)", "fraud", _can_approve_exception,
+           ConfirmForm, _approve_exception),
     Action("authorise", "Authorise SIM swap", "authorise", _can_authorise, NoteForm, _authorise),
     Action("execute", "Record executed Auriga swap", "execute", _can_execute, ExecuteForm, _execute),
     Action("recheck", "Re-check with supplier now", "execute",
@@ -286,3 +356,217 @@ def make_form(action: Action, case, data=None):
     if action.form is ReserveStockForm:
         return ReserveStockForm(data, case=case)
     return action.form(data)
+
+
+# ── Lost / stolen incidents (CT-004 V1.2 §2–§4) ──────────────────────────
+#
+# The same pattern for `LineSecurityIncident`. No step marks a line barred or
+# restored by hand: only a supplier read can (`confirm_bar`, `confirm_restore`).
+# Who may do what, and "a different person" for the restore, are enforced by
+# services.incidents; the buttons only hide what can't apply.
+
+I = LineSecurityIncident.Status
+IC = IncidentCommand.Status
+
+
+class ReasonForm(forms.Form):
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=255)
+
+
+class AurigaTicketForm(forms.Form):
+    ticket_reference = forms.CharField(max_length=64, label="Auriga / Ops ticket reference")
+    correlation_id = forms.CharField(max_length=128, required=False, label="Supplier correlation / transaction ID")
+
+
+class RestoreRequestForm(forms.Form):
+    method = forms.ChoiceField(choices=StepUpGrant.Method.choices, initial=StepUpGrant.Method.SUPERVISED_SUPPORT,
+                               label="How you re-verified the customer")
+    policy_version = forms.CharField(max_length=32, help_text="Version of the Security-approved procedure you followed.")
+    external_reference = forms.CharField(max_length=128, label="Call / ticket reference",
+                                         help_text="No passwords, codes or ID images.")
+    account_recovered = forms.BooleanField(
+        label="The account is back under the customer's control (passwords reset, sessions signed out)",
+    )
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=255,
+                             help_text="Why service should be restored (e.g. SIM found, replacement bound).")
+
+
+@dataclass
+class IncidentAction:
+    key: str
+    label: str
+    perm: str  # key in services.incidents.PERM
+    available: Callable[[LineSecurityIncident], bool]
+    form: type
+    run: Callable  # (incident, user, cleaned) -> str message
+
+
+def _incident_command(incident, operation, statuses):
+    return incident.commands.filter(operation=operation, status__in=statuses).first()
+
+
+def _bar_waiting(i):
+    return i.status == I.REPORTED and _incident_command(i, IncidentCommand.Operation.SECURITY_BAR, [IC.PENDING])
+
+
+def _restore_open(i, statuses):
+    return _incident_command(i, IncidentCommand.Operation.SECURITY_RESTORE, statuses) is not None
+
+
+def _record_bar(i, user, d):
+    incidents.record_bar_execution(i, executor=user, ticket_reference=d["ticket_reference"],
+                                   correlation_id=d["correlation_id"])
+    return "Bar recorded. It counts as barred only once a supplier read confirms it: use \"Confirm bar\"."
+
+
+BAR_RESULT = {
+    I.BARRED: "The network confirms the bar. The customer now sees it as barred.",
+    I.BAR_UNCONFIRMED: "The supplier read doesn't show the line barred. Operations has been alerted; check Auriga "
+                       "before sending anything again.",
+}
+
+
+def _confirm_bar(i, user, d):
+    incident = incidents.confirm_bar(i, actor=user)
+    return BAR_RESULT.get(incident.status, f"Supplier read recorded ({incident.status}).")
+
+
+def _bar_failed(i, user, d):
+    incidents.record_bar_failure(i, executor=user, reason=d["reason"])
+    return "Bar recorded as rejected. Recover it by hand, then use \"Retry bar\"."
+
+
+def _retry_bar(i, user, d):
+    incidents.retry_bar(i, actor=user, reason=d["reason"])
+    return "A new bar is waiting for Network Ops."
+
+
+def _withdraw(i, user, d):
+    incidents.withdraw(i, actor=user, reason=d["reason"])
+    return "Report withdrawn; the line is no longer frozen."
+
+
+def _request_restore(i, user, d):
+    incidents.request_restore(i, actor=user, method=d["method"], policy_version=d["policy_version"],
+                              external_reference=d["external_reference"], account_recovered=d["account_recovered"],
+                              reason=d["reason"])
+    return "Restore requested. A Network Ops Authoriser (a different person) must authorise it."
+
+
+def _authorise_restore(i, user, d):
+    incidents.authorise_restore(i, authoriser=user)
+    return "Restore authorised. A third person must carry it out in Auriga."
+
+
+def _execute_restore(i, user, d):
+    incidents.record_restore_execution(i, executor=user, ticket_reference=d["ticket_reference"],
+                                       correlation_id=d["correlation_id"])
+    return "Restore recorded. The line stays frozen until \"Confirm restore\" reads it active."
+
+
+def _confirm_restore(i, user, d):
+    incident = incidents.confirm_restore(i, actor=user)
+    if incident.status == I.RESTORED:
+        return "The network shows the line active. Restored; the line is no longer frozen."
+    return "The supplier read doesn't show the line active yet. It stays frozen; Operations has been alerted."
+
+
+def _cancel_restore(i, user, d):
+    incidents.cancel_restore(i, actor=user, reason=d["reason"])
+    return "Restore cancelled; the bar stays."
+
+
+def _close_incident(i, user, d):
+    incidents.close(i, actor=user, reason=d["reason"])
+    return "Incident closed."
+
+
+INCIDENT_ACTIONS = [
+    IncidentAction("record_bar", "Record bar carried out in Auriga", "execute_bar", _bar_waiting,
+                   AurigaTicketForm, _record_bar),
+    IncidentAction("confirm_bar", "Confirm bar (supplier read)", "execute_bar",
+                   lambda i: i.status in (I.BAR_PENDING, I.BAR_UNCONFIRMED), ConfirmForm, _confirm_bar),
+    IncidentAction("bar_failed", "Bar rejected by the network", "execute_bar",
+                   lambda i: i.status in (I.BAR_PENDING, I.BAR_UNCONFIRMED), ReasonForm, _bar_failed),
+    IncidentAction("retry_bar", "Retry bar", "report",
+                   lambda i: i.status in (I.BAR_FAILED, I.BAR_UNCONFIRMED), ReasonForm, _retry_bar),
+    IncidentAction("withdraw", "Withdraw report (bar not sent)", "report",
+                   lambda i: i.status == I.REPORTED and not i.commands.filter(status__in=(IC.SENT, IC.UNKNOWN)).exists(),
+                   ReasonForm, _withdraw),
+    IncidentAction("request_restore", "Restore: request (person 1 of 3)", "request_restore",
+                   lambda i: i.status in (I.BARRED, I.SWAPPED) and incidents.restore_enabled(),
+                   RestoreRequestForm, _request_restore),
+    IncidentAction("authorise_restore", "Restore: authorise (person 2 of 3)", "authorise_restore",
+                   lambda i: i.status == I.RESTORE_PENDING and not _restore_open(i, IncidentCommand.OPEN_STATUSES),
+                   ConfirmForm, _authorise_restore),
+    IncidentAction("execute_restore", "Restore: record Auriga restore (person 3 of 3)", "execute_restore",
+                   lambda i: i.status == I.RESTORE_PENDING and _restore_open(i, [IC.PENDING]),
+                   AurigaTicketForm, _execute_restore),
+    IncidentAction("confirm_restore", "Confirm restore (supplier read)", "execute_restore",
+                   lambda i: i.status == I.RESTORE_PENDING and _restore_open(i, [IC.SENT, IC.UNKNOWN]),
+                   ConfirmForm, _confirm_restore),
+    IncidentAction("cancel_restore", "Cancel restore (bar stays)", "request_restore",
+                   lambda i: i.status == I.RESTORE_PENDING and not _restore_open(i, [IC.SENT, IC.UNKNOWN]),
+                   ReasonForm, _cancel_restore),
+    IncidentAction("close", "Close incident", "request_restore", lambda i: i.status == I.RESTORED,
+                   ReasonForm, _close_incident),
+]
+INCIDENT_BY_KEY = {a.key: a for a in INCIDENT_ACTIONS}
+
+
+def incident_permitted(user, action: IncidentAction) -> bool:
+    return bool(user.is_staff and user.has_perm(incidents.PERM[action.perm]))
+
+
+def incident_actions_for(user, incident) -> list:
+    return [a for a in INCIDENT_ACTIONS if a.available(incident) and incident_permitted(user, a)]
+
+
+# ── Assisted forms (no existing record yet) ──────────────────────────────
+
+
+class LineLookupField(forms.CharField):
+    """A line by its UUID or its current number (07… or 447…)."""
+
+    def clean(self, value):
+        from apps.add_line.models import Line
+
+        value = super().clean(value).strip()
+        try:
+            return Line.objects.select_related("owner", "sim").get(uuid=uuid.UUID(value))
+        except (ValueError, Line.DoesNotExist):
+            pass
+        digits = "".join(ch for ch in value if ch.isdigit())
+        if digits.startswith("0"):
+            digits = "44" + digits[1:]
+        matches = list(Line.objects.select_related("owner", "sim").filter(current_msisdn=digits)[:2]) if digits else []
+        if len(matches) != 1:
+            raise forms.ValidationError("No single line matches that UUID or number.")
+        return matches[0]
+
+
+class AssistedReportForm(forms.Form):
+    line = LineLookupField(max_length=64, label="Line (UUID or mobile number)")
+    reason = forms.ChoiceField(choices=LineSecurityIncident.Reason.choices)
+    id_check_reference = forms.CharField(
+        max_length=64, label="Identity check reference",
+        help_text="The signed ID procedure you followed and its call / ticket reference (V1.2 §6). No ID images.",
+    )
+    note = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=180, required=False)
+
+
+class AssistedReplacementForm(forms.Form):
+    line = LineLookupField(max_length=64, label="Line (UUID or mobile number)")
+    reason = forms.ChoiceField(choices=ReplacementReason.choices)
+    note = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=255,
+                           help_text="How the customer contacted us and why. Lost / stolen: the bar must already "
+                                     "be network-confirmed.")
+    line1 = forms.CharField(max_length=100, required=False, label="Delivery address line 1 (physical SIM only)")
+    line2 = forms.CharField(max_length=100, required=False)
+    town = forms.CharField(max_length=60, required=False)
+    county = forms.CharField(max_length=60, required=False)
+    postcode = forms.CharField(max_length=10, required=False)
+
+    def delivery_address(self) -> dict:
+        d = self.cleaned_data
+        return {k: d.get(k, "") for k in ("line1", "line2", "town", "county", "postcode")}

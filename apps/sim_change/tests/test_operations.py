@@ -217,13 +217,35 @@ class FulfilmentTests(OpsTestBase):
         self.assertEqual(case.physical_fulfilment, "SHIPPED")
 
     def test_delivered_then_receipt_then_authorise(self):
+        """Shared handover check (CT-004 V1.2 §5): staff 'delivered' + customer
+        confirmation still isn't enough without a courier record check."""
         case = operations.record_dispatch(self.case, actor=self.executor, carrier="DPD", tracking_reference="T")
         case = operations.record_delivered(case, actor=self.executor)
         with self.assertRaises(TransitionError):
             operations.authorise(case, actor=self.authoriser)  # courier delivered isn't receipt
-        case = set_fulfilment(case, "physical", "RECEIPT_CONFIRMED", source=StatusSource.CUSTOMER)
+        operations.record_courier_check(case, actor=self.executor, tracking_reference_checked="T",
+                                        outcome="DELIVERED", destination_matches=True, evidence_reference="POD-9")
+        case.refresh_from_db()
+        case = req.confirm_receipt(self.customer, case)
         command = operations.authorise(case, actor=self.authoriser)
         self.assertEqual(command.status, "PENDING")
+
+    def test_missing_courier_check_sends_case_to_review(self):
+        case = operations.record_dispatch(self.case, actor=self.executor, carrier="DPD", tracking_reference="T")
+        case = req.confirm_receipt(self.customer, case)
+        with self.assertRaises(TransitionError) as ctx:
+            operations.authorise(case, actor=self.authoriser)
+        self.assertEqual(ctx.exception.code, "HANDOVER_REVIEW_REQUIRED")
+        case.refresh_from_db()
+        self.assertEqual(case.status, S.HOLD_REVIEW)
+        self.assertFalse(case.commands.exists())
+
+    def test_courier_check_needs_permission(self):
+        case = operations.record_dispatch(self.case, actor=self.executor, carrier="DPD", tracking_reference="T")
+        with self.assertRaises(TransitionError) as ctx:
+            operations.record_courier_check(case, actor=self.agent, tracking_reference_checked="T",
+                                            outcome="DELIVERED", destination_matches=True, evidence_reference="P")
+        self.assertEqual(ctx.exception.code, "PERMISSION_DENIED")
 
 
 class HoldTests(OpsTestBase):

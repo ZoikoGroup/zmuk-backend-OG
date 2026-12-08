@@ -24,7 +24,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from ..models import LineOperationLock, ProviderCommand, SimTypeChangeCase, SimTypeChangeEvent, StatusSource
+from ..models import ProviderCommand, SimTypeChangeCase, SimTypeChangeEvent, StatusSource
 from . import crypto, line_lock
 from .transitions import TransitionError, transition, verifier_of
 
@@ -35,7 +35,7 @@ def _require_line_lock(case: SimTypeChangeCase):
     """Execution path (Change plan V1.1 B2): the case must still hold the
     line's lock and no number transfer may have started on the line."""
     try:
-        line_lock.verify_held(case.line, LineOperationLock.Operation.SIM_TYPE_CHANGE, str(case.uuid))
+        line_lock.verify_held(case.line, case.lock_operation, str(case.uuid))
     except line_lock.LineBusy as exc:
         raise TransitionError(exc.code, exc.message, 409) from exc
 
@@ -69,6 +69,17 @@ def authorise_swap(case: SimTypeChangeCase, *, authoriser, reason: str = "",
                    channel: str = ProviderCommand.Channel.MANUAL_AURIGA) -> ProviderCommand:
     _require_staff(authoriser, "authorise the swap")
     _require_swap_window()
+    if case.to_type == "psim":
+        # V1.2 §5 E: no swap before A–D. A delivery or risk problem moves the
+        # case to HOLD_REVIEW (kept, not rolled back) before refusing.
+        from . import receipt
+
+        case.refresh_from_db()
+        handover = receipt.evaluate(case)
+        if handover.review_reasons and not handover.incomplete:
+            receipt.send_to_review(case, handover.review_reasons, source=StatusSource.SUPPORT, actor=authoriser)
+            raise TransitionError("HANDOVER_REVIEW_REQUIRED",
+                                  "Sent to enhanced review: " + " ".join(handover.staff_summary()), 409)
     with transaction.atomic():
         case = SimTypeChangeCase.objects.select_for_update().get(pk=case.pk)
         if case.status != S.STOCK_RESERVED:

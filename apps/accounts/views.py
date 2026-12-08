@@ -27,6 +27,9 @@ from .serializers import (
     ChangePasswordSerializer,
     ProfilePreferencesSerializer,
 )
+from apps.security.models import SessionRevocation
+from apps.security.sessions import sign_out_everywhere
+
 from .models import UserProfile
 from .utils import get_safe_frontend_origin
 
@@ -189,6 +192,28 @@ class LogoutAPI(APIView):
         return Response({"message": "Logged out successfully"})
 
 
+# ---------------- SIGN OUT ALL DEVICES ----------------
+
+class SignOutAllAPI(APIView):
+    """POST /api/accounts/sign-out-all/  body: {"confirm": true}
+
+    Signs this account out of every device, including this one, and emails
+    the customer (CT-004 CTO V1.2 §7). The frontend must then clear its
+    stored token and go to the sign-in page.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if request.data.get("confirm") is not True:
+            return Response(
+                {"error": "Please confirm that you want to sign out of all devices.", "code": "CONFIRMATION_REQUIRED"},
+                status=400,
+            )
+        sign_out_everywhere(request.user, source=SessionRevocation.Source.CUSTOMER, actor=request.user,
+                            request=request)
+        return Response({"message": "You have been signed out of all devices.", "signed_out": True})
+
+
 # ---------------- DASHBOARD ----------------
 
 class DashboardAPI(APIView):
@@ -274,6 +299,9 @@ class ResetPasswordAPI(APIView):
 
         user.set_password(serializer.validated_data["password"])
         user.save()
+        # Anyone still signed in with the old token (e.g. on a stolen phone)
+        # is signed out too (CT-004 CTO V1.2 §7).
+        sign_out_everywhere(user, source=SessionRevocation.Source.PASSWORD_RESET, actor=user, request=request)
         return Response({"message": "Password reset successful"})
 
 

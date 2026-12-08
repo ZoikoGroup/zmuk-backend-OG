@@ -26,7 +26,7 @@
               {% endfor %}
               <table width="100%" cellpadding="0" cellspacing="0" style="background:#f8f9fa;border-radius:8px;padding:20px;margin-bottom:24px;">
                 {% if msisdn_masked %}<tr><td style="padding:6px 0;font-size:14px;color:#444;"><strong style="color:#0e1929;">Number:</strong> {{ msisdn_masked }}</td></tr>{% endif %}
-                <tr><td style="padding:6px 0;font-size:14px;color:#444;"><strong style="color:#0e1929;">Change:</strong> {{ direction }}</td></tr>
+                {% if direction %}<tr><td style="padding:6px 0;font-size:14px;color:#444;"><strong style="color:#0e1929;">Change:</strong> {{ direction }}</td></tr>{% endif %}
                 <tr><td style="padding:6px 0;font-size:14px;color:#444;"><strong style="color:#0e1929;">Reference:</strong> {{ reference }}</td></tr>
               </table>
 
@@ -37,6 +37,13 @@
                 </p>
                 <p style="margin:0 0 12px;color:#555;font-size:13px;line-height:1.6;">
                   This link works for {{ report_days }} days and doesn't need you to sign in. Please don't forward it.
+                </p>
+              {% endif %}
+
+              {% if contact %}
+                <p style="margin:0 0 16px;color:#444;font-size:15px;line-height:1.6;">
+                  <strong>Contact us:</strong> call {{ contact.phone }} ({{ contact.hours }}) or use our
+                  <a href="{{ contact.url }}" style="color:#0e8f74;">Contact Us page</a>.
                 </p>
               {% endif %}
 

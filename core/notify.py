@@ -281,3 +281,25 @@ def notify_team_of_stuck_lock(line_ref, operation, reference, held_hours):
         ],
         line_ref,
     )
+
+
+def notify_team_of_security_incident(incident_ref, line_ref, headline, details=()):
+    """Email the team about a lost / stolen SIM incident that needs action
+    (bar to carry out, bar outcome unknown, in-flight change to reconcile…).
+    References only, no customer details. Never raises."""
+    return _send_ops_alert(
+        f"URGENT: {_clean(headline)} ({_clean(incident_ref)})",
+        [
+            f"{_clean(headline)}.",
+            "",
+            f"Incident: {_clean(incident_ref)}",
+            f"Line: {_clean(line_ref)}",
+            *[_clean(d) for d in details],
+            "",
+            "A lost or stolen SIM bar takes priority over every other change on the line. Do not lift a bar "
+            "or resend a supplier action without the incident's own two-person steps.",
+            "Find it in Django admin: Sim change > Line security incidents.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        incident_ref,
+    )

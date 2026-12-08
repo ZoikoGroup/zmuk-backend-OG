@@ -50,8 +50,9 @@ class ReconcileTestBase(TestCase):
         line.sim.save(update_fields=["msisdn"])
         case = to_stock_reserved(open_case(owner=self.user, line=line, to_type=to_type), self.staff)
         Sim.objects.filter(pk=case.new_sim_id).update(inventory_purpose="swap", inventory=Sim.Inventory.RESERVED)
-        SwapSimStock.objects.create(sim=case.new_sim, sim_format=to_type, source="t", status="RESERVED",
-                                    reserved_case=case)
+        # to_stock_reserved already creates the stock row for a physical SIM.
+        SwapSimStock.objects.update_or_create(
+            sim=case.new_sim, defaults=dict(sim_format=to_type, source="t", status="RESERVED", reserved_case=case))
         if to_type == "psim":
             case = deliver_physical(case, self.staff)
         return to_swap_in_progress(case, self.staff)

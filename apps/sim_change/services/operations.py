@@ -42,6 +42,7 @@ PERM = {
     "stock": "sim_change.manage_stock",
     "fraud": "sim_change.review_fraud",
     "cases": "sim_change.manage_cases",
+    "courier": "sim_change.check_courier",
 }
 
 
@@ -79,7 +80,7 @@ def record_verification(case: SimTypeChangeCase, *, agent, method: str, assuranc
     with transaction.atomic():
         grant = StepUpGrant.objects.create(
             tenant=case.tenant, case=case, line=case.line, subject=case.owner,
-            purpose=StepUpGrant.Purpose.SIM_TYPE_CHANGE, verification_method=method, assurance_result=assurance,
+            purpose=case.step_up_purpose, verification_method=method, assurance_result=assurance,
             risk_tier=case_risk_tier(case), risk_decision_id=risk_decision_id.strip()[:64],
             policy_version=policy_version.strip()[:32], external_reference=external_reference.strip()[:128],
             verified_by=agent, expires_at=timezone.now() + timedelta(minutes=step_up_minutes()),
@@ -122,7 +123,8 @@ def _continue_verified(case, grant, actor, role) -> SimTypeChangeCase:
 def pending_approvals():
     """High-risk passed verifications waiting for a Security / Fraud approver."""
     return StepUpGrant.objects.filter(
-        purpose=StepUpGrant.Purpose.SIM_TYPE_CHANGE, assurance_result=StepUpGrant.Assurance.PASSED,
+        purpose__in=(StepUpGrant.Purpose.SIM_TYPE_CHANGE, StepUpGrant.Purpose.SIM_REPLACEMENT),
+        assurance_result=StepUpGrant.Assurance.PASSED,
         risk_tier="high", approved_by__isnull=True, consumed_at__isnull=True, revoked_at__isnull=True,
         expires_at__gt=timezone.now(), case__status=S.VERIFY_REQUIRED,
     )
@@ -182,6 +184,35 @@ def record_delivered(case, *, actor) -> SimTypeChangeCase:
                           actor_role="network_ops", reason="courier reports delivered")
 
 
+def record_courier_check(case, *, actor, tracking_reference_checked: str, outcome: str, destination_matches: bool,
+                         evidence_reference: str, note: str = ""):
+    """Named staff member records what the courier's own tracking record shows (V1.2 §5 B)."""
+    require(actor, "courier")
+    from . import receipt
+
+    return receipt.record_courier_check(
+        case, actor=actor, tracking_reference_checked=tracking_reference_checked, outcome=outcome,
+        destination_matches=destination_matches, evidence_reference=evidence_reference, note=note,
+    )
+
+
+def request_handover_exception(case, *, actor, method: str, reason: str, evidence_reference: str = ""):
+    """Security / Fraud person 1 of 2 (V1.2 §5 D)."""
+    require(actor, "fraud")
+    from . import receipt
+
+    return receipt.request_exception(case, actor=actor, method=method, reason=reason,
+                                     evidence_reference=evidence_reference)
+
+
+def approve_handover_exception(exception, *, actor) -> SimTypeChangeCase:
+    """Security / Fraud person 2 of 2: must be someone else."""
+    require(actor, "fraud")
+    from . import receipt
+
+    return receipt.approve_exception(exception, approver=actor)
+
+
 def record_delivery_exception(case, *, actor, reason: str) -> SimTypeChangeCase:
     require(actor, "fulfil")
     if not reason.strip():
@@ -218,6 +249,11 @@ def release_hold(case, *, actor, note: str) -> SimTypeChangeCase:
         raise TransitionError("NOT_ON_HOLD", "This request isn't on hold.", 409)
     if case.status == S.RECONCILIATION_REQUIRED:
         raise TransitionError("RECONCILE_WITH_SUPPLIER", "Only a supplier read can resolve reconciliation.", 409)
+    if case.status == S.HOLD_REVIEW:
+        # CT-004 V1.2 §5 D: no one-person override. Released only through the
+        # two-person handover exception (shared receipt check).
+        raise TransitionError("TWO_PERSON_EXCEPTION_REQUIRED",
+                              "An enhanced review needs a documented exception approved by two staff.", 409)
     if not note.strip():
         raise TransitionError("NOTE_REQUIRED", "Record why the hold is being released.", 422)
     return transition(case, case.held_from_status, source=StatusSource.SUPPORT, actor=actor, reason=note)

@@ -36,7 +36,7 @@ from django.utils import timezone
 
 from .. import states
 from ..models import (
-    ActionOwner, EsimFulfilment, LineOperationLock, PhysicalFulfilment, ProviderCommand, SimTypeChangeCase,
+    ActionOwner, EsimFulfilment, PhysicalFulfilment, ProviderCommand, SimTypeChangeCase,
     SimTypeChangeEvent, StatusSource, StepUpGrant, SupplierVerificationEvidence,
 )
 from . import line_lock
@@ -54,6 +54,7 @@ DEFAULT_ACTION_OWNER = {
     S.SWAP_IN_PROGRESS: ActionOwner.SUPPLIER,
     S.SERVICE_READY: ActionOwner.CUSTOMER,
     S.HOLD_FRAUD: ActionOwner.SECURITY,
+    S.HOLD_REVIEW: ActionOwner.SECURITY,
     S.HOLD_CUSTOMER: ActionOwner.CUSTOMER,
     S.SUPPORT_REQUIRED: ActionOwner.SUPPORT,
     S.RECONCILIATION_REQUIRED: ActionOwner.NETWORK_OPS,
@@ -130,7 +131,7 @@ def check_step_up(case: SimTypeChangeCase, grant, purpose: str, now) -> StepUpGr
 def verifier_of(case: SimTypeChangeCase):
     """The staff member whose verification moved this case to VERIFIED."""
     grant = case.step_up_grants.filter(
-        purpose=StepUpGrant.Purpose.SIM_TYPE_CHANGE, consumed_at__isnull=False,
+        purpose=case.step_up_purpose, consumed_at__isnull=False,
     ).order_by("-consumed_at").first()
     return grant.verified_by_id if grant else None
 
@@ -154,17 +155,23 @@ def _guard_main(case, to_status, *, step_up, evidence, now):
     """Status-specific guards. Returns (grant_to_consume, evidence)."""
     grant = None
     if to_status == S.VERIFIED:
-        grant = check_step_up(case, step_up, StepUpGrant.Purpose.SIM_TYPE_CHANGE, now)
+        grant = check_step_up(case, step_up, case.step_up_purpose, now)
     elif to_status == S.STOCK_RESERVED and case.new_sim_id is None:
         raise TransitionError("NO_STOCK_RESERVED", "Reserve a replacement SIM first.", 409)
     elif to_status == S.PROVIDER_PENDING:
         command = _open_command(case)
         if command is None or command.status != ProviderCommand.Status.PENDING or not command.authorised_by_id:
             raise TransitionError("SWAP_NOT_AUTHORISED", "The swap needs Network Ops authorisation first.", 409)
-        if case.to_type == "psim" and case.physical_fulfilment != P.RECEIPT_CONFIRMED:
-            raise TransitionError(
-                "RECEIPT_NOT_CONFIRMED", "The customer must confirm they have the new SIM before the swap.", 409,
-            )
+        if case.to_type == "psim":
+            # Shared CT-004/CT-005 handover check (V1.2 §5 A–D), never ICCID alone.
+            from . import receipt  # local import: receipt builds on this module
+
+            handover = receipt.evaluate(case)
+            if not handover.passed:
+                raise TransitionError(
+                    "HANDOVER_NOT_PROVEN",
+                    "The physical SIM handover isn't proven yet: " + " ".join(handover.staff_summary()), 409,
+                )
     elif to_status == S.SWAP_IN_PROGRESS:
         command = _open_command(case)
         if command is None or command.status != ProviderCommand.Status.SENT:
@@ -237,6 +244,11 @@ def transition(case: SimTypeChangeCase, to_status: str, *, source: str, actor=No
             reason=reason[:255], evidence=evidence, detail=detail or {}, trace_id=trace_id,
         )
 
+        if to_status == S.SUPPLIER_BINDING_CONFIRMED and case.is_replacement:
+            from . import incidents  # local import: incidents builds on this module
+
+            incidents.on_replacement_bound(case)  # records SWAPPED; never lifts a bar
+
         if to_status in NOTIFY_ON:
             # Customer alert, sent only once this change is committed.
             case_pk = case.pk
@@ -276,7 +288,7 @@ def set_fulfilment(case: SimTypeChangeCase, track: str, to_status: str, *, sourc
         customer_targets = states.CUSTOMER_PHYSICAL_TARGETS if track == "physical" else states.CUSTOMER_ESIM_TARGETS
         if source == StatusSource.CUSTOMER and to_status not in customer_targets:
             raise TransitionError("NOT_PERMITTED", "This step can't be taken by the customer.", 403)
-        if case.status == S.HOLD_FRAUD:
+        if case.status == S.HOLD_FRAUD or (case.status == S.HOLD_REVIEW and source == StatusSource.CUSTOMER):
             raise TransitionError("CASE_ON_HOLD", "This request is on hold for a security review.", 409)
 
         now = timezone.now()
@@ -308,16 +320,27 @@ def set_fulfilment(case: SimTypeChangeCase, track: str, to_status: str, *, sourc
     return case
 
 
-def open_case(*, owner, line, to_type: str, actor=None, consent: dict | None = None) -> SimTypeChangeCase:
+def open_case(*, owner, line, to_type: str, actor=None, consent: dict | None = None,
+              kind: str = "TYPE_CHANGE", reason: str = "", source: str = StatusSource.CUSTOMER) -> SimTypeChangeCase:
     """Create a REQUESTED case and take the line's lock, in one transaction.
 
-    Eligibility, verification and quote are later steps; this only records
-    the request and its redacted before-snapshot.
+    `kind` TYPE_CHANGE (CT-005) needs the other SIM type; REPLACEMENT
+    (CT-004) needs the same type and a `reason`. Eligibility, verification and
+    quote are later steps; this only records the request and its redacted
+    before-snapshot.
     """
     from apps.add_line.models import SimType
 
-    from ..models import Direction
+    from ..models import CaseKind, Direction, ReplacementReason
     from .crypto import fingerprint
+
+    if kind not in CaseKind.values:
+        raise TransitionError("INVALID_KIND", "Unknown kind of SIM request.", 422)
+    replacement = kind == CaseKind.REPLACEMENT
+    if replacement and reason not in ReplacementReason.values:
+        raise TransitionError("REASON_REQUIRED", "Choose why the SIM needs replacing.", 422)
+    if not replacement:
+        reason = ""
 
     with transaction.atomic():
         line = line_lock.lock_line_row(line.pk)
@@ -326,13 +349,19 @@ def open_case(*, owner, line, to_type: str, actor=None, consent: dict | None = N
         if line.sim_id is None:
             raise TransitionError("NO_SIM_ON_LINE", "This line has no SIM to change.", 409)
         from_type = line.sim.sim_type_key
-        if to_type not in SimType.values or to_type == from_type:
+        if to_type not in SimType.values:
+            raise TransitionError("INVALID_TARGET", "Choose a SIM type for this line.", 422)
+        if replacement and to_type != from_type:
+            # Cross-format is CT-005, never a replacement (CT-004 v1.1 §1).
+            raise TransitionError("INVALID_TARGET", "A replacement keeps the same SIM type as this line.", 422)
+        if not replacement and to_type == from_type:
             raise TransitionError("INVALID_TARGET", "Choose the other SIM type for this line.", 422)
 
         case = SimTypeChangeCase(
-            owner=owner, line=line, from_type=from_type, to_type=to_type,
-            direction=Direction.for_types(from_type, to_type), old_sim=line.sim,
-            status=S.REQUESTED, status_source=StatusSource.CUSTOMER, consent=consent or {},
+            owner=owner, line=line, from_type=from_type, to_type=to_type, case_kind=kind,
+            replacement_reason=reason,
+            direction=Direction.for_case(kind, from_type, to_type), old_sim=line.sim,
+            status=S.REQUESTED, status_source=source, consent=consent or {},
             # The track that doesn't apply is NOT_REQUIRED from the start.
             physical_fulfilment=P.NOT_STARTED if to_type == SimType.PSIM else P.NOT_REQUIRED,
             esim_fulfilment=E.NOT_STARTED if to_type == SimType.ESIM else E.NOT_REQUIRED,
@@ -346,12 +375,13 @@ def open_case(*, owner, line, to_type: str, actor=None, consent: dict | None = N
             },
         )
         try:
-            line_lock.acquire(line, LineOperationLock.Operation.SIM_TYPE_CHANGE, str(case.uuid))
+            line_lock.acquire(line, case.lock_operation, str(case.uuid))
         except line_lock.LineBusy as exc:
             raise TransitionError(exc.code, str(exc), 409) from exc
         case.save()
         SimTypeChangeEvent.objects.create(
             tenant=case.tenant, case=case, actor=actor, kind="case_opened", status_after=S.REQUESTED,
-            status_source=StatusSource.CUSTOMER, version=case.version,
+            status_source=source, version=case.version,
+            detail={"case_kind": kind, "reason": reason} if replacement else {},
         )
     return case

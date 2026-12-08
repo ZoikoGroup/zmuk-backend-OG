@@ -21,6 +21,11 @@ instead of racing:
 The partial unique constraint on `LineOperationLock` is the final guard if
 anything slips past the checks.
 
+Security freeze (CT-004): while a lost / stolen incident is open on the line
+(`LineSecurityIncident`), every operation except a SIM replacement is refused
+with LINE_SECURITY_HOLD, and transfers are held. The transfer bypass switch
+does not lift the freeze. The bar itself never needs the lock.
+
 Conflicts carry a customer-safe reason and a way to get help. The transfer
 side can be switched off with LINE_LOCK_ENFORCE_ON_PORTS (rollback).
 """
@@ -34,13 +39,19 @@ from django.utils import timezone
 
 from apps.add_line.models import Line, PortRequest
 
-from ..models import LineOperationLock
+from ..models import LineOperationLock, LineSecurityIncident
 
 logger = logging.getLogger("apps.sim_change")
 
 SUPPORT_ROUTE = "You can try again once it has finished, or contact our support team if you need help."
 
 PORT_IN_PROGRESS_MESSAGE = f"A number transfer is in progress on this number. {SUPPORT_ROUTE}"
+
+SECURITY_HOLD = "security_hold"
+SECURITY_HOLD_MESSAGE = (
+    "Changes to this number are paused while we protect it after a lost or stolen SIM report. "
+    "Please contact us on 020 7164 6399."
+)
 
 
 class LineBusy(Exception):
@@ -60,6 +71,7 @@ _CUSTOMER_LABELS = {
     LineOperationLock.Operation.SIM_REPLACEMENT: "SIM replacement",
     LineOperationLock.Operation.SUSPENSION: "suspension",
     "port": "number transfer",
+    SECURITY_HOLD: "security hold",
 }
 
 
@@ -72,8 +84,38 @@ def conflict_message(operation: str) -> str:
     return f"A {operation_label(operation)} is already in progress on this number. {SUPPORT_ROUTE}"
 
 
-def busy_from_lock(lock: LineOperationLock) -> LineBusy:
+def busy_from_lock(lock) -> LineBusy:
+    if lock.operation == SECURITY_HOLD:
+        return LineBusy("LINE_SECURITY_HOLD", SECURITY_HOLD_MESSAGE, SECURITY_HOLD)
     return LineBusy("LINE_OPERATION_IN_PROGRESS", conflict_message(lock.operation), lock.operation)
+
+
+class SecurityHold:
+    """What `blocking_lock` returns when a security incident freezes the line.
+
+    Looks like a LineOperationLock to the transfer code (`operation`,
+    `reference`), so the existing busy / held-transfer paths work unchanged.
+    """
+
+    operation = SECURITY_HOLD
+
+    def __init__(self, incident: LineSecurityIncident):
+        self.incident = incident
+        self.reference = incident.reference
+
+
+def security_hold(line) -> LineSecurityIncident | None:
+    """The open security incident freezing this line, if any."""
+    return LineSecurityIncident.objects.filter(
+        line=line, status__in=LineSecurityIncident.FREEZING_STATUSES,
+    ).first()
+
+
+def _refuse_if_frozen(line, operation: str):
+    if operation == LineOperationLock.Operation.SIM_REPLACEMENT:
+        return  # the one thing allowed on a frozen line
+    if security_hold(line) is not None:
+        raise LineBusy("LINE_SECURITY_HOLD", SECURITY_HOLD_MESSAGE, SECURITY_HOLD)
 
 
 def ports_enforced() -> bool:
@@ -118,6 +160,7 @@ def acquire(line, operation: str, reference: str) -> LineOperationLock:
     _require_atomic("acquire")
 
     line = lock_line_row(line.pk)
+    _refuse_if_frozen(line, operation)
     held = current_lock(line)
     if held is not None:
         if held.operation == operation and held.reference == str(reference):
@@ -143,6 +186,7 @@ def verify_held(line, operation: str, reference: str) -> LineOperationLock:
     _require_atomic("verify_held")
 
     line = lock_line_row(line.pk)
+    _refuse_if_frozen(line, operation)
     held = current_lock(line)
     if held is None or held.operation != operation or held.reference != str(reference):
         if held is not None:
@@ -157,17 +201,22 @@ def verify_held(line, operation: str, reference: str) -> LineOperationLock:
     return held
 
 
-def blocking_lock(line) -> LineOperationLock | None:
+def blocking_lock(line) -> "LineOperationLock | SecurityHold | None":
     """For the transfer code: the lock that stops a PAC/STAC on this line, if any.
 
     Locks the line row first, so call it inside the transaction that creates
     or sends the transfer. Returns None when nothing blocks it, or when the
-    transfer side is switched off (LINE_LOCK_ENFORCE_ON_PORTS=False).
+    transfer side is switched off (LINE_LOCK_ENFORCE_ON_PORTS=False). A
+    security freeze blocks even then: the bypass is for stuck locks, not for
+    a line reported lost or stolen.
     """
     _require_atomic("blocking_lock")
+    line = lock_line_row(line.pk)
+    incident = security_hold(line)
+    if incident is not None:
+        return SecurityHold(incident)
     if not ports_enforced():
         return None
-    line = lock_line_row(line.pk)
     return current_lock(line)
 
 
@@ -188,7 +237,7 @@ def _holder(lock):
         from apps.plan_change.models import PlanChangeRequest
 
         return PlanChangeRequest.objects.filter(reference=lock.reference).first()
-    if lock.operation == LineOperationLock.Operation.SIM_TYPE_CHANGE:
+    if lock.operation in (LineOperationLock.Operation.SIM_TYPE_CHANGE, LineOperationLock.Operation.SIM_REPLACEMENT):
         from ..models import SimTypeChangeCase
 
         return SimTypeChangeCase.objects.filter(uuid=lock.reference).first()
@@ -218,7 +267,8 @@ def stuck_reason(lock, now=None) -> str:
         if holder.status == PlanChangeRequest.Status.SCHEDULED and holder.effective_date > uk_today():
             return ""
     elif isinstance(holder, SimTypeChangeCase) and holder.status in SimTypeChangeCase.TERMINAL_STATUSES:
-        return f"SIM type change has ended ({holder.status}) but still holds the line"
+        what = "SIM replacement" if holder.is_replacement else "SIM type change"
+        return f"{what} has ended ({holder.status}) but still holds the line"
     hours = getattr(settings, "LINE_LOCK_STALE_HOURS", 72)
     if holder.updated_at <= now - timedelta(hours=hours):
         return f"no progress for more than {hours} hours"

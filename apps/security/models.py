@@ -48,6 +48,53 @@ class AccountSecurityEvent(models.Model):
         return f"{self.user} · {self.get_kind_display()} @ {self.occurred_at:%Y-%m-%d %H:%M}"
 
 
+class SessionRevocation(models.Model):
+    """One "sign out of all devices" (CT-004 CTO V1.2 §7, Q4).
+
+    Login uses one DRF token per account, shared by every device and checked
+    against the database on each request, so deleting it signs the account
+    out everywhere at once. This row is the audit record: who asked, why and
+    how many tokens were removed. Rows are never edited or deleted.
+
+    Security staff sign a customer out by adding one of these in Django admin
+    (needs the "add sign-out record" permission); see `apps.security.sessions`.
+    """
+
+    class Source(models.TextChoices):
+        CUSTOMER = "customer", "Customer: sign out all devices"
+        PASSWORD_RESET = "password_reset", "Password reset"
+        SECURITY_STAFF = "security_staff", "Security staff"
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="session_revocations",
+    )
+    source = models.CharField(max_length=20, choices=Source.choices, db_index=True)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="session_revocations_made",
+        help_text="Who did it: the customer, or the staff member.",
+    )
+    reason = models.TextField(blank=True)
+    tokens_revoked = models.PositiveSmallIntegerField(default=0)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.CharField(max_length=200, blank=True)
+    customer_notified = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "sign-out record"
+        verbose_name_plural = "sign-out records (sign out all devices)"
+
+    def __str__(self):
+        return f"{self.user} signed out everywhere ({self.get_source_display()}) @ {self.created_at:%Y-%m-%d %H:%M}"
+
+
 class SuspiciousReport(models.Model):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

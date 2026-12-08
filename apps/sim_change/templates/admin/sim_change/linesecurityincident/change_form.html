@@ -1,0 +1,15 @@
+{% extends "admin/change_form.html" %}
+{% block object-tools-items %}
+  {% for a in incident_actions %}
+    <li><a href="{{ a.url }}">{{ a.label }}</a></li>
+  {% endfor %}
+  {{ block.super }}
+{% endblock %}
+{% block field_sets %}
+  <div class="module" style="padding:8px 12px;margin-bottom:12px;">
+    A bar or restore counts only when a supplier read confirms it. A restore needs three different people.
+    {% if not restore_enabled %}<br><em>Restores are switched off (SIM_SECURITY_RESTORE_ENABLED).</em>{% endif %}
+    {% if not incident_actions %}<br><em>No step is waiting for your role on this incident.</em>{% endif %}
+  </div>
+  {{ block.super }}
+{% endblock %}

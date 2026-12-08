@@ -290,6 +290,9 @@ REST_FRAMEWORK = {
         "sim_change_report": "10/hour",
         "sim_change_esim_access": "5/hour",
         "sim_change_report_link": "20/hour",
+        # Lost / stolen self-report (CT-004 V1.2 §6 anti-abuse; plus a daily
+        # per-customer limit in services.incidents).
+        "sim_security_report": "10/hour",
         # Change or upgrade plan (apps.plan_change).
         "plan_change_quote": "30/hour",
         "plan_change_create": "10/hour",

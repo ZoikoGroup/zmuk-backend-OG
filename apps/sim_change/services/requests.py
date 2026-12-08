@@ -8,9 +8,9 @@ ends up in VERIFY_REQUIRED, waiting for the Customer Security Support Agent.
 After verification `requote_after_verification` moves VERIFIED → QUOTED →
 AWAITING_CONFIRMATION, and the customer confirms with `confirm_request`.
 
-`confirm_receipt` (physical SIM) needs the full ICCID printed on the new card,
-compared without storing it, as proof of possession. Repeated wrong entries
-send the case to support.
+`confirm_receipt` (physical SIM) records the signed-in owner's confirmation.
+It is one part of the shared handover check in `services.receipt` (CT-004
+V1.2 §5); the ICCID is no longer asked for or treated as proof.
 
 `report_unauthorised` opens a real security incident and pauses the case.
 If the swap already happened, a database change can't undo it, so the
@@ -34,7 +34,6 @@ from .transitions import TransitionError, open_case, set_fulfilment, transition
 
 logger = logging.getLogger("apps.sim_change")
 S = SimTypeChangeCase.Status
-MAX_RECEIPT_ATTEMPTS = 5
 
 BLOCK_STATUS = {"SUPPLIER_STATUS_UNAVAILABLE": 503, "FEATURE_DISABLED": 403}
 
@@ -113,9 +112,16 @@ def requote_after_verification(case: SimTypeChangeCase, *, actor=None) -> SimTyp
     """VERIFIED → QUOTED → AWAITING_CONFIRMATION with a fresh signed quote."""
     if case.status != S.VERIFIED:
         raise TransitionError("TRANSITION_NOT_ALLOWED", "The request hasn't been verified yet.", 409)
-    result = eligibility.assess(case.owner, case.line, to_type=case.to_type, read_supplier=False)
-    result.blocked = [b for b in result.blocked if b != "OPEN_REQUEST"]  # this case itself
-    raise_if_blocked(result)
+    if case.is_replacement:
+        from . import replacement  # CT-004 rules; the agent already handled who may ask
+
+        result = replacement.assess(case.owner, case.line, reason=case.replacement_reason, assisted=True,
+                                    read_supplier=False, this_case=case)
+        replacement.raise_if_blocked(result)
+    else:
+        result = eligibility.assess(case.owner, case.line, to_type=case.to_type, read_supplier=False)
+        result.blocked = [b for b in result.blocked if b != "OPEN_REQUEST"]  # this case itself
+        raise_if_blocked(result)
     # The customer confirmed their device when they made the request.
     checks = quote.ESIM_DEVICE_CHECKS if case.to_type == "esim" else quote.PSIM_DEVICE_CHECKS
     fresh = quote.build_quote(case.owner, result, device=dict.fromkeys(checks, True))
@@ -144,27 +150,16 @@ def cancel_request(user, case: SimTypeChangeCase, expected_version: int | None =
                       reason="cancelled by customer")
 
 
-def confirm_receipt(user, case: SimTypeChangeCase, iccid: str) -> SimTypeChangeCase:
-    if case.to_type != "psim" or case.physical_fulfilment not in (
-        PhysicalFulfilment.SHIPPED, PhysicalFulfilment.DELIVERED,
-    ):
-        raise TransitionError("TRANSITION_NOT_ALLOWED", "There's no SIM on its way for this request.", 409)
-    failures = case.events.filter(kind="receipt_check_failed").count()
-    if failures >= MAX_RECEIPT_ATTEMPTS:
-        raise TransitionError("RECEIPT_ATTEMPTS_EXCEEDED", "Please contact support to confirm your new SIM.", 429)
+def confirm_receipt(user, case: SimTypeChangeCase) -> SimTypeChangeCase:
+    """The signed-in owner confirms the parcel arrived (shared receipt check C).
 
-    if case.new_sim_id is None or not crypto.same_identifier(crypto.fingerprint(case.new_sim.iccid), iccid):
-        with transaction.atomic():
-            SimTypeChangeEvent.objects.create(
-                tenant=case.tenant, case=case, actor=user, kind="receipt_check_failed",
-                status_source=StatusSource.CUSTOMER, version=case.version,
-            )
-            if failures + 1 >= MAX_RECEIPT_ATTEMPTS:
-                transition(case, S.SUPPORT_REQUIRED, source=StatusSource.SYSTEM,
-                           reason="too many wrong SIM numbers entered on receipt")
-        raise TransitionError("ICCID_MISMATCH", "That number doesn't match the SIM we sent. Check the number on the card.", 422)
-    return set_fulfilment(case, "physical", PhysicalFulfilment.RECEIPT_CONFIRMED, source=StatusSource.CUSTOMER,
-                          actor=user)
+    No ICCID is asked for any more (CT-004 V1.2 §5): it is not a secret and not
+    proof of possession. The swap still waits for the courier check and the
+    stock chain (`services.receipt`).
+    """
+    from . import receipt
+
+    return receipt.confirm_by_customer(user, case)
 
 
 def report_unauthorised(user, case: SimTypeChangeCase, note: str = "") -> SimTypeChangeCase:

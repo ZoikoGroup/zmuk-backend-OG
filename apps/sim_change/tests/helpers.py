@@ -6,7 +6,9 @@ from django.test import override_settings
 from django.utils import timezone
 
 from apps.add_line.models import Line
-from apps.sim_change.models import SimTypeChangeCase, StatusSource, StepUpGrant, SupplierVerificationEvidence
+from apps.sim_change.models import (
+    SimTypeChangeCase, StatusSource, StepUpGrant, SupplierVerificationEvidence, SwapSimStock,
+)
 from apps.sim_change.services import commands
 from apps.sim_change.services.transitions import set_fulfilment, transition
 from apps.sims.models import Sim
@@ -48,7 +50,7 @@ def make_line(owner, esim=False, msisdn="447700900123"):
 
 def make_grant(case, verified_by, **overrides):
     values = dict(
-        case=case, line=case.line, subject=case.owner, purpose=StepUpGrant.Purpose.SIM_TYPE_CHANGE,
+        case=case, line=case.line, subject=case.owner, purpose=case.step_up_purpose,
         verification_method=StepUpGrant.Method.SUPERVISED_SUPPORT, assurance_result=StepUpGrant.Assurance.PASSED,
         policy_version="draft-1", verified_by=verified_by, expires_at=timezone.now() + timedelta(minutes=10),
     )
@@ -88,16 +90,39 @@ def to_stock_reserved(case, staff: Staff):
     case = transition(case, S.AWAITING_CONFIRMATION, source=SYS)
     case = transition(case, S.CASE_ACCEPTED, source=CUST)
     case.new_sim = make_sim(esim=case.to_type == "esim")
-    case.save(update_fields=["new_sim"])
+    if case.to_type == "psim":
+        # Stock chain (shared receipt check A): reserved Swap SIM with Ops'
+        # supplier check, and an approved delivery address on the case.
+        SwapSimStock.objects.create(
+            sim=case.new_sim, sim_format="psim", status=SwapSimStock.Status.RESERVED, reserved_case=case,
+            reserved_by=staff.authoriser, supplier_check_reference="AUR-CHECK-1", source="test",
+        )
+        case.delivery_snapshot_encrypted = "encrypted-test-address"
+        case.delivery_address_fingerprint = "fp-test-address"
+        case.save(update_fields=["new_sim", "delivery_snapshot_encrypted", "delivery_address_fingerprint"])
+    else:
+        case.save(update_fields=["new_sim"])
     return transition(case, S.STOCK_RESERVED, source=SUP)
 
 
-def deliver_physical(case, staff: Staff):
+TRACKING = "RM123456789GB"
+
+
+def ship_physical(case, staff: Staff):
     case = set_fulfilment(case, "physical", "AWAITING_DISPATCH", source=SUP, actor=staff.authoriser)
-    case = set_fulfilment(case, "physical", "SHIPPED", source=SUP, actor=staff.authoriser,
-                          carrier="Royal Mail", tracking_reference="RM123456789GB")
-    case = set_fulfilment(case, "physical", "DELIVERED", source=SUP)
-    return set_fulfilment(case, "physical", "RECEIPT_CONFIRMED", source=CUST)
+    return set_fulfilment(case, "physical", "SHIPPED", source=SUP, actor=staff.authoriser,
+                          carrier="Royal Mail", tracking_reference=TRACKING)
+
+
+def deliver_physical(case, staff: Staff):
+    """Dispatch, a matching courier check (B) and the owner's confirmation (C)."""
+    from apps.sim_change.services import receipt
+
+    case = ship_physical(case, staff)
+    receipt.record_courier_check(case, actor=staff.authoriser, tracking_reference_checked=TRACKING,
+                                 outcome="DELIVERED", destination_matches=True, evidence_reference="POD-1")
+    case.refresh_from_db()
+    return receipt.confirm_by_customer(case.owner, case)
 
 
 def to_swap_in_progress(case, staff: Staff):
