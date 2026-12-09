@@ -38,6 +38,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.add_line.models import Line, PortRequest
+from core.contact import phone as support_phone
 
 from ..models import LineOperationLock, LineSecurityIncident
 
@@ -50,7 +51,7 @@ PORT_IN_PROGRESS_MESSAGE = f"A number transfer is in progress on this number. {S
 SECURITY_HOLD = "security_hold"
 SECURITY_HOLD_MESSAGE = (
     "Changes to this number are paused while we protect it after a lost or stolen SIM report. "
-    "Please contact us on 020 7164 6399."
+    f"Please contact us on {support_phone()}."
 )
 
 

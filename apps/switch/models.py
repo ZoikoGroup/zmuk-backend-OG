@@ -588,7 +588,9 @@ class ContractTerms(ApprovedContent):
     company_number = models.CharField(max_length=20, default="16564980")
     registered_office = models.CharField(
         max_length=255, default="167–169 Great Portland Street, 5th Floor, London W1W 5PF")
-    support_phone = models.CharField(max_length=40, default="020 7164 6399")
+    # New versions start from the one support contact record (core/contact.py).
+    # Approved versions are never edited: Legal issues a new version instead.
+    support_phone = models.CharField(max_length=40, default="+44 207 164 6399")
     support_email = models.EmailField(default="info@zoikomobile.co.uk")
     website = models.CharField(max_length=120, default="zoikomobile.co.uk")
 

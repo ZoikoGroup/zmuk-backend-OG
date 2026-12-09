@@ -42,8 +42,9 @@
 
               {% if contact %}
                 <p style="margin:0 0 16px;color:#444;font-size:15px;line-height:1.6;">
-                  <strong>Contact us:</strong> call {{ contact.phone }} ({{ contact.hours }}) or use our
+                  <strong>Contact us:</strong> call <a href="tel:{{ contact.tel }}" style="color:#0e8f74;">{{ contact.phone }}</a> ({{ contact.hours }}) or use our
                   <a href="{{ contact.url }}" style="color:#0e8f74;">Contact Us page</a>.
+                  {% if contact.after_hours %}{{ contact.after_hours }}{% elif contact.after_hours_note %}{{ contact.after_hours_note }}{% endif %}
                 </p>
               {% endif %}
 

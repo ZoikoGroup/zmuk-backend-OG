@@ -576,9 +576,15 @@ class SupplierVerificationEvidence(models.Model):
 
     @property
     def binding_confirmed(self) -> bool:
+        return self.identity_confirmed and self.service_active
+
+    @property
+    def identity_confirmed(self) -> bool:
+        """The swap happened to the right subscriber, number and SIM, whatever
+        the new SIM's service status (a lost / stolen line stays barred)."""
         return all((
             self.msisdn_matches, self.subscriber_matches, self.current_serial_is_target,
-            self.old_serial_detached, self.service_active, self.commercial_terms_unchanged,
+            self.old_serial_detached, self.commercial_terms_unchanged,
         ))
 
 
@@ -868,10 +874,13 @@ class LineSecurityIncident(models.Model):
     transfer, only a SIM replacement (`services.line_lock`).
 
     Bar: the report itself authorises it (customer or one agent, no second
-    approver); Network Ops records the manual Auriga bar; only a fresh
-    supplier read showing the line barred makes it BARRED. A timeout or
-    unclear read is BAR_UNCONFIRMED (escalate, never retry blindly); an
-    explicit supplier rejection is BAR_FAILED (staffed recovery).
+    approver). REPORTED carries no supplier command: the bar work item
+    (`IncidentCommand`) is created only when Network Ops record the manual
+    Auriga bar. Only a fresh supplier read of the same SIM and subscriber
+    showing the line barred makes it BARRED, with that read kept as evidence
+    (`IncidentSupplierRead`). A refusal, timeout, stale or mismatched read or
+    unknown outcome is BAR_UNCONFIRMED: escalate, reconcile, never retry
+    blindly (Engineering Handoff §03).
 
     Restore: never automatic. Security records a fresh step-up, a different
     person authorises, a third person executes, and only a fresh read showing
@@ -890,8 +899,7 @@ class LineSecurityIncident(models.Model):
     class Status(models.TextChoices):
         REPORTED = "REPORTED", "Reported, bar not yet sent"
         BAR_PENDING = "BAR_PENDING", "Bar sent, waiting for network confirmation"
-        BAR_UNCONFIRMED = "BAR_UNCONFIRMED", "Bar outcome unknown (escalated)"
-        BAR_FAILED = "BAR_FAILED", "Bar rejected by the network (staffed recovery)"
+        BAR_UNCONFIRMED = "BAR_UNCONFIRMED", "Bar not confirmed: refused, unknown or unproven (escalated)"
         BARRED = "BARRED", "Barred (network confirmed)"
         SWAPPED = "SWAPPED", "Replacement SIM bound (line still barred)"
         RESTORE_PENDING = "RESTORE_PENDING", "Restore requested"
@@ -900,10 +908,24 @@ class LineSecurityIncident(models.Model):
 
     # Statuses in which the line stays frozen.
     FREEZING_STATUSES = (
-        Status.REPORTED, Status.BAR_PENDING, Status.BAR_UNCONFIRMED, Status.BAR_FAILED, Status.BARRED,
+        Status.REPORTED, Status.BAR_PENDING, Status.BAR_UNCONFIRMED, Status.BARRED,
         Status.SWAPPED, Status.RESTORE_PENDING,
     )
     CLOSED_STATUSES = (Status.RESTORED, Status.CLOSED)
+
+    class LineState(models.TextChoices):
+        """What the line looked like before the bar (G5: a suspension that was
+        already there must never count as our bar)."""
+        ACTIVE = "active", "Active"
+        SUSPENDED = "suspended", "Already suspended / barred"
+        UNKNOWN = "unknown", "Not sure"
+
+    class NewSimState(models.TextChoices):
+        """The replacement SIM as the supplier showed it when the swap was
+        confirmed (G10). Barred is expected; active or unknown is alerted."""
+        BARRED = "barred", "Barred (expected)"
+        ACTIVE = "active", "Active - check the bar"
+        UNKNOWN = "unknown", "Unknown - check the bar"
 
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     reference = models.CharField(max_length=16, unique=True, default=_incident_reference, editable=False)
@@ -925,10 +947,28 @@ class LineSecurityIncident(models.Model):
         SimTypeChangeCase, on_delete=models.PROTECT, null=True, blank=True, related_name="security_incidents"
     )
 
-    # Last supplier read used to judge the bar / restore.
+    # The line before the bar: our record at report time, and what Network
+    # Ops saw in Auriga just before applying the bar.
+    line_status_at_report = models.CharField(max_length=24, blank=True, default="")
+    status_before_bar = models.CharField(max_length=16, choices=LineState.choices, blank=True, default="")
+
+    # Last supplier read used to judge the bar / restore (every read is kept
+    # in IncidentSupplierRead; these mirror the latest one).
     supplier_status = models.CharField(max_length=32, blank=True, default="")
     supplier_correlation_id = models.CharField(max_length=128, blank=True, default="")
     supplier_read_at = models.DateTimeField(null=True, blank=True)
+    # The read that proved the bar / the restore.
+    bar_evidence = models.ForeignKey(
+        "IncidentSupplierRead", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    restore_evidence = models.ForeignKey(
+        "IncidentSupplierRead", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    # The replacement SIM when the swap was confirmed, and the read showing it.
+    new_sim_state_after_swap = models.CharField(max_length=8, choices=NewSimState.choices, blank=True, default="")
+    swap_evidence = models.ForeignKey(
+        "IncidentSupplierRead", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
 
     # Restore (V1.2 §4): fresh step-up recorded by Security, then two more people.
     restore_requested_by = models.ForeignKey(
@@ -1059,3 +1099,60 @@ class IncidentCommand(models.Model):
 
     def __str__(self):
         return f"{self.operation} · {self.status}"
+
+
+class IncidentSupplierRead(models.Model):
+    """One supplier read taken to judge a bar or a restore (Handoff §03).
+
+    Every read is kept, accepted or not, so the evidence behind BARRED /
+    RESTORED can always be shown: which SIM and subscriber were read, what the
+    supplier said, when, and why it was or wasn't enough. No full SIM
+    identifiers or raw responses: the response is kept only as a hash.
+    Append-only.
+    """
+
+    class Purpose(models.TextChoices):
+        BAR = "bar", "Bar"
+        SWAP = "swap", "Swap (new SIM state)"
+        RESTORE = "restore", "Restore"
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    tenant = tenant_field()
+    incident = models.ForeignKey(LineSecurityIncident, on_delete=models.PROTECT, related_name="reads")
+    purpose = models.CharField(max_length=8, choices=Purpose.choices)
+    read_ok = models.BooleanField(default=False)
+    supplier_status = models.CharField(max_length=32, blank=True, default="")
+    correlation_id = models.CharField(max_length=128, blank=True, default="")
+    read_at = models.DateTimeField(null=True, blank=True)
+    sim_matches = models.BooleanField(default=False)
+    msisdn_matches = models.BooleanField(default=False)
+    subscriber_matches = models.BooleanField(default=False)
+    # "subscriber_id" when we hold the supplier subscriber ID, else "msisdn".
+    subscriber_basis = models.CharField(max_length=16, blank=True, default="")
+    response_sha256 = models.CharField(max_length=64, blank=True, default="")
+    accepted = models.BooleanField(default=False)
+    # Why it wasn't enough (codes), empty when accepted.
+    problems = models.JSONField(default=list, blank=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "incident supplier read"
+
+    def __str__(self):
+        return f"{self.reference} · {self.purpose} · {'accepted' if self.accepted else 'not accepted'}"
+
+    @property
+    def reference(self) -> str:
+        return "RD-" + self.uuid.hex[:10].upper()
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValueError("Incident supplier reads are append-only")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Incident supplier reads are append-only")

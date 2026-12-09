@@ -36,7 +36,7 @@ class TransatelAdminThrottle(AnonRateThrottle):
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.sims.models import Sim
+from apps.sims.models import Sim, SimNetworkAction
 from apps.sims.transatel.client import APIClient
 from apps.sims.transatel.exceptions import TransatelAPIError
 
@@ -212,47 +212,140 @@ class SearchSimsView(APIView):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# SCOPE: CONNECTIVITY_MANAGEMENT_WRITE — Reactivate SIM
+# SCOPE: CONNECTIVITY_MANAGEMENT_WRITE — Reactivate / suspend SIM (staff)
+# CT-004 G8 / F3: each action needs its own permission, a reason and a ticket
+# reference, and every request is recorded (SimNetworkAction), refused ones
+# included. A reactivation is refused while the SIM is on a security hold.
 # ═════════════════════════════════════════════════════════════════════════════
 
-class ReactivateSimView(APIView):
+MIN_REASON_LENGTH = 10
+
+
+class _HasSimPermission(IsAdminUser):
+    """Staff AND the action's own permission (set as `required_permission`)."""
+
+    def has_permission(self, request, view):
+        return super().has_permission(request, view) and request.user.has_perm(view.required_permission)
+
+
+def _mask(iccid):
+    iccid = str(iccid or "")
+    return iccid if len(iccid) < 8 else f"{iccid[:4]}{'*' * (len(iccid) - 8)}{iccid[-4:]}"
+
+
+class _SimNetworkActionView(APIView):
+    permission_classes = [_HasSimPermission]
+    throttle_classes = [TransatelAdminThrottle]
+    network_action = ""
+    required_permission = ""
+
+    def _blockers(self, iccid, sim):
+        return []
+
+    def _call(self, iccid, request):
+        raise NotImplementedError
+
+    def post(self, request, iccid):
+        reason = str(request.data.get("reason", "") or "").strip()
+        ticket = str(request.data.get("ticket_reference", "") or "").strip()
+        problems = {}
+        if len(reason) < MIN_REASON_LENGTH:
+            problems["reason"] = f"Give a reason of at least {MIN_REASON_LENGTH} characters."
+        if not ticket:
+            problems["ticket_reference"] = "Give the ticket reference."
+        if problems:
+            return Response({"success": False, "code": "DETAILS_REQUIRED", "errors": problems}, status=400)
+
+        sim = Sim.objects.filter(iccid=iccid).first() or Sim.objects.filter(serial_number=iccid).first()
+        record = {
+            "action": self.network_action, "sim": sim, "iccid_masked": _mask(iccid),
+            "requested_by": request.user, "requested_by_name": request.user.get_username(),
+            "reason": reason, "ticket_reference": ticket[:100],
+        }
+
+        blockers = self._blockers(iccid, sim)
+        if blockers:
+            SimNetworkAction.objects.create(**record, outcome=SimNetworkAction.Outcome.REFUSED, blockers=blockers)
+            logger.warning("Refused staff %s of %s by %s: %s", self.network_action, _mask(iccid),
+                           request.user.get_username(), ", ".join(blockers))
+            if blockers == ["SIM_NOT_RECOGNISED"]:
+                return Response({
+                    "success": False, "code": "SIM_NOT_RECOGNISED", "blockers": blockers,
+                    "message": "We hold no SIM with this ICCID / serial, so we can't check it isn't on a "
+                               "security hold. Use the ICCID exactly as stored on the SIM record.",
+                }, status=409)
+            return Response({
+                "success": False, "code": "SECURITY_HOLD", "blockers": blockers,
+                "message": "This SIM is on a security hold (lost / stolen incident open, or the SIM was "
+                           "replaced). It can't be reactivated here; use the incident restore process.",
+            }, status=409)
+
+        try:
+            ok, data, api_status = self._call(iccid, request)
+        except Exception as exc:  # timeout / config / client error: the network may have changed anyway
+            SimNetworkAction.objects.create(**record, outcome=SimNetworkAction.Outcome.FAILED,
+                                            blockers=[f"ERROR: {type(exc).__name__}"])
+            logger.exception("Staff %s of %s failed", self.network_action, _mask(iccid))
+            return Response({"success": False, "code": "SUPPLIER_ERROR",
+                             "message": "The supplier call failed; check the SIM in Auriga before retrying."},
+                            status=502)
+        SimNetworkAction.objects.create(
+            **record, outcome=SimNetworkAction.Outcome.SENT if ok else SimNetworkAction.Outcome.FAILED,
+            supplier_http_status=api_status,
+        )
+        return Response({"success": ok, "data": data}, status=200 if ok else api_status)
+
+
+class ReactivateSimView(_SimNetworkActionView):
     """POST /api/v1/transatel/reactivate/<iccid>/
 
     Calls: POST /connectivity-management/subscribers/api/subscribers/sim-serial/{iccid}/reactivate
+    Body: {"reason": "...", "ticket_reference": "...", "ratePlan": optional}
 
     ⚠️ THIS ACTUALLY CHANGES THE SIM ON THE LIVE NETWORK.
+    Needs sims.reactivate_sim_on_network. Refused (409 SECURITY_HOLD) while
+    the SIM is on a security hold; there is no override. Refused (409
+    SIM_NOT_RECOGNISED) for an ICCID / serial we hold no SIM for, because it
+    can't be checked.
     """
-    permission_classes = [IsAdminUser]
-    throttle_classes = [TransatelAdminThrottle]
+    network_action = SimNetworkAction.Action.REACTIVATE
+    required_permission = "sims.reactivate_sim_on_network"
 
-    def post(self, request, iccid):
+    def _blockers(self, iccid, sim):
+        from apps.sim_change.services.incidents import reactivation_blockers
+
+        if sim is None:  # fail closed: an identifier we can't match can't be checked
+            return ["SIM_NOT_RECOGNISED"]
+        found = reactivation_blockers(sim_serial=sim.iccid, msisdn=sim.msisdn)
+        if sim.serial_number and sim.serial_number != sim.iccid:
+            found += [r for r in reactivation_blockers(sim_serial=sim.serial_number) if r not in found]
+        return found
+
+    def _call(self, iccid, request):
         rate_plan = request.data.get(
             "ratePlan",
             getattr(settings, "TRANSATEL", {}).get("RATE_PLAN", "MVNA Wholesale PAYM 7"),
         )
         endpoint = f"/connectivity-management/subscribers/api/subscribers/sim-serial/{iccid}/reactivate"
-        ok, data, api_status = _api_call("POST", endpoint, data={"ratePlan": rate_plan})
-        return Response({"success": ok, "data": data}, status=200 if ok else api_status)
+        return _api_call("POST", endpoint, data={"ratePlan": rate_plan})
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# SCOPE: CONNECTIVITY_MANAGEMENT_WRITE — Suspend SIM
-# ═════════════════════════════════════════════════════════════════════════════
-
-class SuspendSimView(APIView):
+class SuspendSimView(_SimNetworkActionView):
     """POST /api/v1/transatel/suspend/<iccid>/
 
     Calls: POST /connectivity-management/subscribers/api/subscribers/sim-serial/{iccid}/suspend
+    Body: {"reason": "...", "ticket_reference": "..."}
 
     ⚠️ THIS ACTUALLY SUSPENDS THE SIM ON THE LIVE NETWORK.
+    Needs sims.suspend_sim_on_network.
     """
-    permission_classes = [IsAdminUser]
-    throttle_classes = [TransatelAdminThrottle]
+    network_action = SimNetworkAction.Action.SUSPEND
+    required_permission = "sims.suspend_sim_on_network"
 
-    def post(self, request, iccid):
+    def _call(self, iccid, request):
         endpoint = f"/connectivity-management/subscribers/api/subscribers/sim-serial/{iccid}/suspend"
-        ok, data, api_status = _api_call("POST", endpoint, data=request.data or {})
-        return Response({"success": ok, "data": data}, status=200 if ok else api_status)
+        body = {k: v for k, v in request.data.items() if k not in ("reason", "ticket_reference")}
+        return _api_call("POST", endpoint, data=body)
 
 
 # ═════════════════════════════════════════════════════════════════════════════

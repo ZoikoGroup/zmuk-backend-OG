@@ -378,6 +378,21 @@ class AurigaTicketForm(forms.Form):
     correlation_id = forms.CharField(max_length=128, required=False, label="Supplier correlation / transaction ID")
 
 
+class BarExecutionForm(AurigaTicketForm):
+    status_before_bar = forms.ChoiceField(
+        choices=LineSecurityIncident.LineState.choices, label="What Auriga showed for the line just before the bar",
+        help_text="If the line was already suspended or barred, the bar can't be confirmed automatically: a second "
+                  "person confirms it from Auriga evidence.",
+    )
+
+
+class BarEvidenceForm(forms.Form):
+    evidence_reference = forms.CharField(max_length=128, label="Auriga evidence reference",
+                                         help_text="Screen / ticket reference showing the security bar on this SIM.")
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 3}), max_length=255,
+                             help_text="Why the bar is confirmed although the automatic check couldn't prove it.")
+
+
 class RestoreRequestForm(forms.Form):
     method = forms.ChoiceField(choices=StepUpGrant.Method.choices, initial=StepUpGrant.Method.SUPERVISED_SUPPORT,
                                label="How you re-verified the customer")
@@ -406,7 +421,9 @@ def _incident_command(incident, operation, statuses):
 
 
 def _bar_waiting(i):
-    return i.status == I.REPORTED and _incident_command(i, IncidentCommand.Operation.SECURITY_BAR, [IC.PENDING])
+    # REPORTED carries no command (G9): the bar work item is created when it's recorded.
+    return i.status == I.REPORTED and not _incident_command(i, IncidentCommand.Operation.SECURITY_BAR,
+                                                            IncidentCommand.OPEN_STATUSES)
 
 
 def _restore_open(i, statuses):
@@ -415,30 +432,46 @@ def _restore_open(i, statuses):
 
 def _record_bar(i, user, d):
     incidents.record_bar_execution(i, executor=user, ticket_reference=d["ticket_reference"],
-                                   correlation_id=d["correlation_id"])
+                                   status_before_bar=d["status_before_bar"], correlation_id=d["correlation_id"])
     return "Bar recorded. It counts as barred only once a supplier read confirms it: use \"Confirm bar\"."
 
 
 BAR_RESULT = {
     I.BARRED: "The network confirms the bar. The customer now sees it as barred.",
-    I.BAR_UNCONFIRMED: "The supplier read doesn't show the line barred. Operations has been alerted; check Auriga "
-                       "before sending anything again.",
+    I.BAR_UNCONFIRMED: "The supplier read doesn't prove the bar on this SIM. Operations has been alerted; check "
+                       "Auriga before sending anything again.",
 }
+
+
+def _read_problems(incident) -> str:
+    read = incident.reads.order_by("-created_at", "-id").first()
+    if read is None or not read.problems:
+        return ""
+    return " " + " ".join(incidents.PROBLEMS.get(p, p) for p in read.problems)
 
 
 def _confirm_bar(i, user, d):
     incident = incidents.confirm_bar(i, actor=user)
-    return BAR_RESULT.get(incident.status, f"Supplier read recorded ({incident.status}).")
+    message = BAR_RESULT.get(incident.status, f"Supplier read recorded ({incident.status}).")
+    return message if incident.status == I.BARRED else message + _read_problems(incident)
 
 
-def _bar_failed(i, user, d):
-    incidents.record_bar_failure(i, executor=user, reason=d["reason"])
-    return "Bar recorded as rejected. Recover it by hand, then use \"Retry bar\"."
+def _confirm_bar_evidence(i, user, d):
+    incident = incidents.confirm_bar_with_evidence(i, actor=user, evidence_reference=d["evidence_reference"],
+                                                   reason=d["reason"])
+    if incident.status == I.BARRED:
+        return "Bar confirmed from Auriga evidence and a fresh read. The customer now sees it as barred."
+    return "The fresh read doesn't support the bar, so it stays unconfirmed." + _read_problems(incident)
+
+
+def _bar_refused(i, user, d):
+    incidents.record_bar_refusal(i, executor=user, reason=d["reason"])
+    return "Bar recorded as refused (not confirmed). Take a supplier read, then use \"Retry bar\"."
 
 
 def _retry_bar(i, user, d):
     incidents.retry_bar(i, actor=user, reason=d["reason"])
-    return "A new bar is waiting for Network Ops."
+    return "Retry authorised. Network Ops can now record the new bar."
 
 
 def _withdraw(i, user, d):
@@ -483,15 +516,22 @@ def _close_incident(i, user, d):
 
 INCIDENT_ACTIONS = [
     IncidentAction("record_bar", "Record bar carried out in Auriga", "execute_bar", _bar_waiting,
-                   AurigaTicketForm, _record_bar),
+                   BarExecutionForm, _record_bar),
     IncidentAction("confirm_bar", "Confirm bar (supplier read)", "execute_bar",
                    lambda i: i.status in (I.BAR_PENDING, I.BAR_UNCONFIRMED), ConfirmForm, _confirm_bar),
-    IncidentAction("bar_failed", "Bar rejected by the network", "execute_bar",
-                   lambda i: i.status in (I.BAR_PENDING, I.BAR_UNCONFIRMED), ReasonForm, _bar_failed),
-    IncidentAction("retry_bar", "Retry bar", "report",
-                   lambda i: i.status in (I.BAR_FAILED, I.BAR_UNCONFIRMED), ReasonForm, _retry_bar),
-    IncidentAction("withdraw", "Withdraw report (bar not sent)", "report",
-                   lambda i: i.status == I.REPORTED and not i.commands.filter(status__in=(IC.SENT, IC.UNKNOWN)).exists(),
+    IncidentAction("confirm_bar_evidence", "Confirm bar from Auriga evidence (second person)", "execute_bar",
+                   lambda i: i.status == I.BAR_UNCONFIRMED and _incident_command(
+                       i, IncidentCommand.Operation.SECURITY_BAR, [IC.SENT, IC.UNKNOWN]) is not None,
+                   BarEvidenceForm, _confirm_bar_evidence),
+    IncidentAction("bar_refused", "Bar refused by the network", "execute_bar",
+                   lambda i: i.status in (I.BAR_PENDING, I.BAR_UNCONFIRMED) and _incident_command(
+                       i, IncidentCommand.Operation.SECURITY_BAR, [IC.SENT, IC.UNKNOWN]) is not None,
+                   ReasonForm, _bar_refused),
+    IncidentAction("retry_bar", "Retry bar", "report", lambda i: i.status == I.BAR_UNCONFIRMED,
+                   ReasonForm, _retry_bar),
+    IncidentAction("withdraw", "Withdraw report (bar not carried out)", "report",
+                   lambda i: i.status == I.REPORTED and not i.commands.filter(
+                       operation=IncidentCommand.Operation.SECURITY_BAR).exists(),
                    ReasonForm, _withdraw),
     IncidentAction("request_restore", "Restore: request (person 1 of 3)", "request_restore",
                    lambda i: i.status in (I.BARRED, I.SWAPPED) and incidents.restore_enabled(),

@@ -28,9 +28,9 @@ def give(user, *codenames):
     return type(user).objects.get(pk=user.pk)  # fresh permission cache
 
 
-def read(status="Active", active=True, matches=True, ok=True):
+def read(status="Active", active=True, matches=True, ok=True, sim_id=None):
     return LineRead(ok=ok, supplier_status=status, active=active, msisdn_matches=matches,
-                    read_at=timezone.now(), correlation_id="rd-1")
+                    read_at=timezone.now(), correlation_id="rd-1", sim_id=sim_id)
 
 
 @TEST_KEYS
@@ -50,9 +50,9 @@ class ReplacementTestBase(TestCase):
             return replacement.assess(self.owner, line, reason=reason, **kw)
 
     def bar(self, line):
-        incident, _ = incidents.report(line, reported_by=self.owner, reason="stolen", channel="self_service")
-        incidents.record_bar_execution(incident, executor=self.ops, ticket_reference="OPS-1")
-        return incidents.confirm_bar(incident, read=read(status="Suspended", active=False))
+        incident, _ = incidents.report(line, reported_by=self.agent, reason="stolen", channel="assisted")
+        incidents.record_bar_execution(incident, executor=self.ops, ticket_reference="OPS-1", status_before_bar="active")
+        return incidents.confirm_bar(incident, read=read(status="Suspended", active=False, sim_id=line.sim_id))
 
 
 class WhoMayAskTests(ReplacementTestBase):
@@ -118,7 +118,7 @@ class LineStateTests(ReplacementTestBase):
 class LostStolenTests(ReplacementTestBase):
     def test_needs_a_report_then_a_confirmed_bar(self):
         self.assertIn("INCIDENT_REQUIRED", self.assess(self.psim_line, "stolen", assisted=True).blocked)
-        incidents.report(self.psim_line, reported_by=self.owner, reason="stolen", channel="self_service")
+        incidents.report(self.psim_line, reported_by=self.agent, reason="stolen", channel="assisted")
         self.assertIn("BAR_NOT_CONFIRMED", self.assess(self.psim_line, "stolen", assisted=True).blocked)
 
     def test_barred_line_is_eligible_without_unbarring_and_is_high_risk(self):

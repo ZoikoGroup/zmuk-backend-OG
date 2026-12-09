@@ -39,7 +39,7 @@ from ..models import (
     ActionOwner, EsimFulfilment, PhysicalFulfilment, ProviderCommand, SimTypeChangeCase,
     SimTypeChangeEvent, StatusSource, StepUpGrant, SupplierVerificationEvidence,
 )
-from . import line_lock
+from . import line_lock, supplier
 
 S = SimTypeChangeCase.Status
 P = PhysicalFulfilment
@@ -142,7 +142,7 @@ def _check_evidence(case, evidence, now, *, must_confirm: bool) -> SupplierVerif
         raise TransitionError("EVIDENCE_REQUIRED", "A supplier read for this case is required.", 422)
     if now - evidence.fetched_at > evidence_max_age():
         raise TransitionError("EVIDENCE_STALE", "The supplier read is too old; read the supplier again.", 412)
-    if must_confirm and not evidence.binding_confirmed:
+    if must_confirm and not supplier.binding_proven(case, evidence):
         raise TransitionError("BINDING_NOT_PROVEN", "The supplier read does not prove the new SIM is bound.", 422)
     return evidence
 
@@ -247,7 +247,7 @@ def transition(case: SimTypeChangeCase, to_status: str, *, source: str, actor=No
         if to_status == S.SUPPLIER_BINDING_CONFIRMED and case.is_replacement:
             from . import incidents  # local import: incidents builds on this module
 
-            incidents.on_replacement_bound(case)  # records SWAPPED; never lifts a bar
+            incidents.on_replacement_bound(case, evidence)  # records SWAPPED; never lifts a bar
 
         if to_status in NOTIFY_ON:
             # Customer alert, sent only once this change is committed.

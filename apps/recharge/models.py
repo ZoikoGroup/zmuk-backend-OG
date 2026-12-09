@@ -75,6 +75,9 @@ class RechargeOrder(models.Model):
     STATUS_FAILED = "failed"
     STATUS_CANCELLED = "cancelled"
     STATUS_REFUNDED = "refunded"
+    # Paid, but the SIM is on a security hold (CT-004 G8): nothing was sent to
+    # Transatel. Operations decide what happens to the payment.
+    STATUS_ON_HOLD_SECURITY = "on_hold_security"
     STATUS_CHOICES = [
         (STATUS_PENDING, "Pending payment"),
         (STATUS_PROCESSING, "Processing"),
@@ -82,6 +85,7 @@ class RechargeOrder(models.Model):
         (STATUS_FAILED, "Failed"),
         (STATUS_CANCELLED, "Cancelled"),
         (STATUS_REFUNDED, "Refunded"),
+        (STATUS_ON_HOLD_SECURITY, "On hold - security"),
     ]
 
     order_ref = models.CharField(max_length=24, unique=True, editable=False)
@@ -138,11 +142,15 @@ class ReactivationAttempt(models.Model):
     STATUS_SUCCESS = "success"
     STATUS_FAILED = "failed"
     STATUS_SKIPPED = "skipped"
+    # Refused because the SIM is on a security hold (CT-004 G8). Never retried
+    # automatically.
+    STATUS_SECURITY_HOLD = "security_hold"
     STATUS_CHOICES = [
         (STATUS_PENDING, "Pending"),
         (STATUS_SUCCESS, "Success"),
         (STATUS_FAILED, "Failed"),
         (STATUS_SKIPPED, "Skipped"),
+        (STATUS_SECURITY_HOLD, "Blocked - security hold"),
     ]
 
     order = models.ForeignKey(RechargeOrder, on_delete=models.CASCADE, related_name="reactivation_attempts")

@@ -31,9 +31,59 @@ class LineRead:
     msisdn_matches: bool = False
     read_at: object = None
     correlation_id: str = ""
+    # Which SIM was read (our Sim pk), the supplier subscriber ID it returned,
+    # and a hash of the response: evidence for a bar / restore (CT-004 handoff §03).
+    sim_id: int | None = None
+    subscriber_id: str = ""
+    response_sha256: str = ""
 
 
 DETACHED_STATUSES = {"terminated", "deactivated", "cancelled", "canceled", "retired", "deleted"}
+
+# The replacement SIM's service state at swap time (CT-004 G10).
+NEW_SIM_BARRED, NEW_SIM_ACTIVE, NEW_SIM_UNKNOWN = "barred", "active", "unknown"
+
+
+def new_sim_state(status: str, missing: bool = False) -> str:
+    """Barred / active / unknown, from the replacement SIM's supplier status.
+    "Barred" uses the same statuses that prove an emergency bar."""
+    from .incidents import blocking_statuses  # local import: incidents builds on this module
+
+    status = str(status or "").strip().lower()
+    if missing or not status:
+        return NEW_SIM_UNKNOWN
+    if status in ACTIVE_STATUSES:
+        return NEW_SIM_ACTIVE
+    if status in blocking_statuses():
+        return NEW_SIM_BARRED
+    return NEW_SIM_UNKNOWN
+
+
+def security_replacement(case) -> bool:
+    """A replacement on a line whose lost / stolen incident is BARRED: the new
+    SIM is expected to come up barred, so "Active" isn't required to accept
+    the swap (G10, option A)."""
+    from ..models import LineSecurityIncident
+
+    return bool(case.is_replacement) and LineSecurityIncident.objects.filter(
+        line_id=case.line_id, status=LineSecurityIncident.Status.BARRED,
+    ).exists()
+
+
+def binding_proven(case, evidence) -> bool:
+    """Whether a supplier read proves the swap.
+
+    Every case: the full check, including the new SIM being Active.
+    A lost / stolen replacement on a barred line: the same identity checks,
+    with the new SIM barred or active (active is accepted because the swap
+    really happened, and is alerted by `incidents.on_replacement_bound`).
+    An unknown state never proves it.
+    """
+    if evidence.binding_confirmed:
+        return True
+    state = (evidence.checks or {}).get("new_sim_state")
+    return (evidence.identity_confirmed and state in (NEW_SIM_BARRED, NEW_SIM_ACTIVE)
+            and security_replacement(case))
 SUBSCRIBER_ID_KEYS = ("subscriberId", "subscriber_id", "subscriberID")
 
 
@@ -63,7 +113,8 @@ def read_binding(case):
     Checks (Addendum v2.1 §4.2):
     * msisdn_matches / current_serial_is_target: the number from the
       before-snapshot is now on the reserved replacement SIM;
-    * service_active: the replacement SIM is Active;
+    * service_active: the replacement SIM is Active (`checks["new_sim_state"]`
+      also says barred / active / unknown, for lost / stolen replacements);
     * old_serial_detached: the old SIM is terminated, gone, or no longer
       carries the number;
     * subscriber_matches: the supplier subscriber ID is unchanged. If we hold
@@ -114,7 +165,7 @@ def read_binding(case):
         target_serial_fingerprint=crypto.fingerprint(case.new_sim.iccid),
         old_serial_fingerprint=crypto.fingerprint(case.old_sim.iccid),
         checks={"subscriber_basis": basis, "old_status": old_status[:32], "old_missing": old_missing,
-                "new_missing": new_missing},
+                "new_missing": new_missing, "new_sim_state": new_sim_state(new_status, new_missing)},
         response_sha256=digest.hexdigest(), fetched_at=timezone.now(),
     )
 
@@ -154,10 +205,11 @@ def read_line(line) -> LineRead:
         data = get_service().get_subscriber_by_serial(sim.serial_number or sim.iccid) or {}
     except TransatelError as exc:
         logger.warning("Supplier read failed for line %s (ref %s): %s", line.uuid, correlation_id, type(exc).__name__)
-        return LineRead(ok=False, correlation_id=correlation_id)
+        return LineRead(ok=False, correlation_id=correlation_id, sim_id=sim.pk)
 
     status = str(data.get("status", "") or "").strip()
     supplier_msisdn = str(data.get("msisdn", "") or "")
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
     return LineRead(
         ok=True,
         supplier_status=status,
@@ -167,4 +219,7 @@ def read_line(line) -> LineRead:
         ),
         read_at=timezone.now(),
         correlation_id=correlation_id,
+        sim_id=sim.pk,
+        subscriber_id=_subscriber_id(data)[:64],
+        response_sha256=digest,
     )

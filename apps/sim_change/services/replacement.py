@@ -35,6 +35,7 @@ from django.utils import timezone
 
 from apps.add_line.models import Line
 from apps.security.models import SuspiciousReport
+from core.contact import phone as support_phone
 
 from ..models import (
     CaseKind, Direction, LineSecurityIncident, ProviderCommand, ReplacementReason, SimTypeChangeCase,
@@ -50,13 +51,13 @@ ASSISTED_ONLY_REASONS = {R.LOST, R.STOLEN, R.OTHER}
 REASON_SIM_TYPE = {R.DAMAGED: "psim", R.DELETED_ESIM: "esim"}
 
 MESSAGES = {
-    "FEATURE_DISABLED": "Replacement SIMs can't be requested online right now. Please contact us on 020 7164 6399.",
-    "ASSISTED_ONLY": "Please contact us on 020 7164 6399 and our team will arrange your replacement SIM.",
+    "FEATURE_DISABLED": f"Replacement SIMs can't be requested online right now. Please contact us on {support_phone()}.",
+    "ASSISTED_ONLY": f"Please contact us on {support_phone()} and our team will arrange your replacement SIM.",
     "INVALID_REASON": "Choose why the SIM needs replacing.",
     "REASON_NOT_FOR_SIM_TYPE": "That reason doesn't match the SIM on this number.",
     "NO_SIM_ON_LINE": "We can't find a SIM on this number.",
     "LINE_PENDING_ACTIVATION": "This number isn't active yet, so its SIM can't be replaced. Please contact support.",
-    "LINE_SUSPENDED_REVIEW": "This number is suspended. Please contact us on 020 7164 6399 so we can review it.",
+    "LINE_SUSPENDED_REVIEW": f"This number is suspended. Please contact us on {support_phone()} so we can review it.",
     "LINE_NOT_ACTIVE": "This number isn't active, so its SIM can't be replaced.",
     "INCIDENT_REQUIRED": "Report the SIM as lost or stolen first, so we can bar it.",
     "BAR_NOT_CONFIRMED": "We're still confirming the bar on this SIM with the network. A replacement can follow once it's confirmed.",
@@ -238,7 +239,7 @@ def assess(user, line, *, reason: str, assisted: bool = False, read_supplier: bo
             result.blocked.append("SUPPLIER_STATUS_UNAVAILABLE")
         elif not result.read.msisdn_matches:
             result.blocked.append("SUPPLIER_MISMATCH")
-        elif barred and status not in incidents.barred_statuses():
+        elif barred and status not in incidents.blocking_statuses():
             result.blocked.append("SUPPLIER_NOT_BARRED")
         elif not barred and not result.read.active:
             result.blocked.append("SUPPLIER_NOT_ACTIVE")

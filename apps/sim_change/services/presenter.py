@@ -57,21 +57,43 @@ REPLACEMENT_COPY = {
     "cancelled": "This replacement request was cancelled.",
 }
 
-# Lost / stolen (CTO Final Clarification V1.2 §2, §3, §5: approved copy).
-CONTACT = {
-    "url": "https://zoikomobile.co.uk/contact-us",
-    "phone": "020 7164 6399",
-    "hours": "Mon–Fri 08:00–20:00; Sat 09:00–17:00 UK time",
-}
+# Lost / stolen: customer copy from the Lost SIM Engineering Handoff §02
+# (9 Dec 2026), which replaces the V1.2 wording. The contact details come from
+# the one support contact record (core/contact.py).
 INCIDENT_COPY = {
-    "pending": "We have received your lost or stolen SIM report, but we have not yet confirmed that your mobile "
-               "service is barred. Please contact our team urgently using the official Contact Us page.",
-    "confirmed": "Your mobile service has been barred. The network confirmed this at {when}. We will help you "
+    # Urgent self-service is off: shown with the number, hours and after-hours note.
+    "assisted_only": "If your phone or SIM is lost or stolen, contact our team from another phone to request a "
+                     "block on your mobile service.",
+    "pending": "We’ve received your report. We haven’t yet confirmed that your mobile service is barred. "
+               "If you need urgent help, use the contact options below.",
+    # Shown by the frontend when a report submission fails or its outcome is unknown.
+    "not_recorded": "We couldn’t confirm that your report was received. Please use the contact options below "
+                    "to report the loss or theft.",
+    "confirmed": "Your mobile service has been barred. The network confirmed this at {when}. We can help you "
                  "replace your SIM and restore service securely.",
     # Engineering wording from V1.2 §3 (Product to review).
     "billing": "Your normal monthly charges continue while your service is barred, in line with your contract.",
     "restored": "Your mobile service has been restored.",
 }
+
+
+def contact() -> dict:
+    """The support contact block for API responses and emails."""
+    from core.contact import customer_view
+
+    return customer_view()
+
+
+def incident_help() -> dict:
+    """What the frontend needs to show the lost / stolen help panel."""
+    from . import incidents
+
+    return {
+        "self_report_available": incidents.self_report_enabled(),
+        "assisted_message": INCIDENT_COPY["assisted_only"],
+        "not_recorded_message": INCIDENT_COPY["not_recorded"],
+        "contact": contact(),
+    }
 
 
 def mask_msisdn(msisdn: str) -> str:
@@ -206,9 +228,9 @@ def _uk_time(value) -> str:
 def incident_view(incident) -> dict:
     """What the customer sees about a lost / stolen report.
 
-    Never says the line is barred until the network confirmed it (V1.2 §2):
-    every status before BARRED shows the "pending" copy, including an
-    unconfirmed or rejected bar.
+    Never says the line is barred until the network confirmed it (V1.2 §2,
+    Handoff §02): every status before BARRED shows the "pending" copy,
+    including an unconfirmed or refused bar.
     """
     from ..models import LineSecurityIncident
 
@@ -230,9 +252,9 @@ def incident_view(incident) -> dict:
         "bar_status": bar_status,
         "bar_confirmed_at": incident.barred_at if confirmed else None,
         "message": message,
-        "copy_source": "cto_v1_2",
+        "copy_source": "cto_handoff_2026_12_09",
         "billing_message": INCIDENT_COPY["billing"],
-        "contact": CONTACT,
+        "contact": contact(),
         "replacement_case_id": str(incident.replacement_case.uuid) if incident.replacement_case_id else None,
         # A replacement after loss / theft is arranged with our team (agent-assisted).
         "allowed_actions": ["sign_out_everywhere", "contact_us"],
@@ -262,7 +284,7 @@ def replacement_options_view(line, results: list) -> dict:
         } for r in results],
         "open_case_id": str(open_case.uuid) if open_case else None,
         "replacement_stock_available": first.stock_available if first else None,
-        "contact": CONTACT,
+        "contact": contact(),
         "supplier_read_at": read.read_at if read and read.ok else None,
         "correlation_id": read.correlation_id if read else None,
     }

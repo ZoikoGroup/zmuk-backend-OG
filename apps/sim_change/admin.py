@@ -15,7 +15,7 @@ from django.urls import path, reverse
 
 from . import admin_actions
 from .models import (
-    CourierCheck, HandoverException, IncidentCommand, LineOperationLock, LineSecurityIncident,
+    CourierCheck, HandoverException, IncidentCommand, IncidentSupplierRead, LineOperationLock, LineSecurityIncident,
     LineSecurityIncidentEvent, ProviderCommand, SimChangePlanEligibility, SimTypeChangeCase, SimTypeChangeEvent,
     StatusSource, StepUpGrant, SupplierVerificationEvidence, SwapSimStock,
 )
@@ -230,6 +230,21 @@ class IncidentCommandInline(admin.TabularInline):
         return False
 
 
+class IncidentReadInline(admin.TabularInline):
+    """Every supplier read taken for the bar / restore, accepted or not (evidence)."""
+
+    model = IncidentSupplierRead
+    fields = ("created_at", "purpose", "accepted", "supplier_status", "sim_matches", "subscriber_matches",
+              "subscriber_basis", "problems", "correlation_id", "read_at", "recorded_by")
+    readonly_fields = fields
+    extra = 0
+    can_delete = False
+    verbose_name_plural = "supplier reads (evidence)"
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 class IncidentQueueFilter(admin.SimpleListFilter):
     title = "work queue"
     parameter_name = "queue"
@@ -245,6 +260,25 @@ class IncidentQueueFilter(admin.SimpleListFilter):
         return queryset.filter(pk__in=[i.pk for i in open_ones if action.available(i)])
 
 
+class SwapCheckFilter(admin.SimpleListFilter):
+    """Open incidents whose replacement SIM wasn't shown barred after the swap (G10)."""
+
+    title = "new SIM after swap"
+    parameter_name = "swap_check"
+
+    def lookups(self, request, model_admin):
+        return [("check", "Needs a check (active / unknown)"), ("barred", "Barred (expected)")]
+
+    def queryset(self, request, queryset):
+        NS = LineSecurityIncident.NewSimState
+        if self.value() == "check":
+            return queryset.exclude(status__in=LineSecurityIncident.CLOSED_STATUSES).filter(
+                new_sim_state_after_swap__in=[NS.ACTIVE, NS.UNKNOWN])
+        if self.value() == "barred":
+            return queryset.filter(new_sim_state_after_swap=NS.BARRED)
+        return queryset
+
+
 @admin.register(LineSecurityIncident)
 class LineSecurityIncidentAdmin(ReadOnlyAdmin):
     """Lost / stolen reports (CT-004) and their work queue.
@@ -254,11 +288,19 @@ class LineSecurityIncidentAdmin(ReadOnlyAdmin):
     restore. Agent-assisted reports start from "Report lost / stolen SIM".
     """
 
-    list_display = ("reference", "line", "reason", "report_channel", "status", "reported_at", "barred_at")
-    list_filter = (IncidentQueueFilter, "status", "reason", "report_channel")
+    list_display = ("reference", "line", "reason", "report_channel", "status", "session_review",
+                    "new_sim_state_after_swap", "reported_at", "barred_at")
+    list_filter = (IncidentQueueFilter, SwapCheckFilter, "status", "reason", "report_channel")
     search_fields = ("reference", "line__uuid", "owner__email")
     exclude = ("risk_signals",)
-    inlines = [IncidentCommandInline, IncidentEventInline]
+    readonly_fields = ("session_review",)
+    inlines = [IncidentCommandInline, IncidentReadInline, IncidentEventInline]
+
+    @admin.display(description="Session review")
+    def session_review(self, obj):
+        """Unusual-session signals on a self-service report (Security reviews them)."""
+        signals = (obj.risk_signals or {}).get("session_review") or []
+        return ", ".join(incidents.SESSION_REVIEW.get(s, s) for s in signals) or "—"
     change_form_template = "admin/sim_change/linesecurityincident/change_form.html"
     change_list_template = "admin/sim_change/linesecurityincident/change_list.html"
 

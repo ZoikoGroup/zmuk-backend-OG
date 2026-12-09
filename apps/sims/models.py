@@ -296,3 +296,59 @@ class SupplierWriteSwitchChange(models.Model):
     def __str__(self):
         state = lambda on: "ON" if on else "OFF"  # noqa: E731
         return f"{state(self.previous)} → {state(self.enabled)} by {self.changed_by_name or 'system'}"
+
+
+class SimNetworkAction(models.Model):
+    """One staff request to reactivate or suspend a SIM on the live network
+    through /api/v1/transatel/ (CT-004 G8 / F3). Append-only.
+
+    Every request is recorded, including refused ones: who, when, why, the
+    ticket and the outcome. Each action needs its own permission; being
+    staff is not enough. A reactivation is refused while the SIM is on a
+    security hold (lost / stolen incident open, or the SIM was replaced),
+    with no override: the CT-004 restore flow is the only way back.
+    """
+
+    class Action(models.TextChoices):
+        REACTIVATE = "reactivate", "Reactivate"
+        SUSPEND = "suspend", "Suspend"
+
+    class Outcome(models.TextChoices):
+        REFUSED = "refused", "Refused (security hold)"
+        SENT = "sent", "Sent, supplier accepted"
+        FAILED = "failed", "Sent, supplier refused or unreachable"
+
+    action = models.CharField(max_length=16, choices=Action.choices)
+    sim = models.ForeignKey(Sim, on_delete=models.PROTECT, null=True, blank=True, related_name="+")
+    iccid_masked = models.CharField(max_length=40, blank=True, default="")
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # Kept as text too, so the record survives the staff account being removed.
+    requested_by_name = models.CharField(max_length=150, blank=True, default="")
+    reason = models.TextField()
+    ticket_reference = models.CharField(max_length=100)
+    outcome = models.CharField(max_length=16, choices=Outcome.choices)
+    blockers = models.JSONField(default=list, blank=True)
+    supplier_http_status = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        verbose_name = "SIM network action (staff)"
+        verbose_name_plural = "SIM network actions (staff)"
+        permissions = [
+            ("reactivate_sim_on_network", "Can reactivate a SIM on the live network"),
+            ("suspend_sim_on_network", "Can suspend a SIM on the live network"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValueError("SIM network actions are append-only.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("SIM network actions are append-only.")
+
+    def __str__(self):
+        return f"{self.get_action_display()} {self.iccid_masked} by {self.requested_by_name or '?'}: {self.outcome}"

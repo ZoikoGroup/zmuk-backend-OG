@@ -18,9 +18,9 @@ READ = "apps.sim_change.services.supplier.read_line"
 ALERT = "core.notify.notify_team_of_security_incident"
 
 
-def read(status="Suspended", active=False):
+def read(line, status="Suspended", active=False):
     return LineRead(ok=True, supplier_status=status, active=active, msisdn_matches=True,
-                    read_at=timezone.now(), correlation_id="rd-1")
+                    read_at=timezone.now(), correlation_id="rd-1", sim_id=line.sim_id)
 
 
 @TEST_KEYS
@@ -49,12 +49,13 @@ class IncidentAdminTests(TestCase):
         return reverse("admin:sim_change_incident_action", args=[incident.uuid, key])
 
     def reported(self):
-        return incidents.report(self.line, reported_by=self.owner, reason="stolen", channel="self_service")[0]
+        return incidents.report(self.line, reported_by=self.agent, reason="stolen", channel="assisted")[0]
 
     def barred(self):
         incident = self.reported()
-        incidents.record_bar_execution(incident, executor=self.executor, ticket_reference="OPS-1")
-        return incidents.confirm_bar(incident, read=read())
+        incidents.record_bar_execution(incident, executor=self.executor, ticket_reference="OPS-1",
+                                       status_before_bar="active")
+        return incidents.confirm_bar(incident, read=read(self.line))
 
     # ── assisted report ──
 
@@ -94,13 +95,46 @@ class IncidentAdminTests(TestCase):
     def test_record_then_confirm_bar_through_admin(self):
         incident = self.reported()
         client = self.client_for(self.executor)
-        client.post(self.action(incident, "record_bar"), {"ticket_reference": "OPS-9"})
+        client.post(self.action(incident, "record_bar"), {"ticket_reference": "OPS-9", "status_before_bar": "active"})
         incident.refresh_from_db()
         self.assertEqual(incident.status, I.BAR_PENDING)
-        with mock.patch(READ, return_value=read()):
+        with mock.patch(READ, return_value=read(self.line)):
             client.post(self.action(incident, "confirm_bar"), {"confirm": "on"})
         incident.refresh_from_db()
         self.assertEqual(incident.status, I.BARRED)
+
+    def test_refused_bar_through_admin_is_unconfirmed(self):
+        incident = self.reported()
+        client = self.client_for(self.executor)
+        client.post(self.action(incident, "record_bar"), {"ticket_reference": "OPS-9", "status_before_bar": "active"})
+        client.post(self.action(incident, "bar_refused"), {"reason": "Auriga returned an error"})
+        incident.refresh_from_db()
+        self.assertEqual(incident.status, I.BAR_UNCONFIRMED)
+        self.assertTrue(incident.events.filter(kind="bar_refused").exists())
+
+    def test_suspended_line_bar_confirmed_by_a_second_person_from_evidence(self):
+        incident = self.reported()
+        self.client_for(self.executor).post(self.action(incident, "record_bar"),
+                                            {"ticket_reference": "OPS-9", "status_before_bar": "suspended"})
+        with mock.patch(READ, return_value=read(self.line)):
+            self.client_for(self.executor).post(self.action(incident, "confirm_bar"), {"confirm": "on"})
+        incident.refresh_from_db()
+        self.assertEqual(incident.status, I.BAR_UNCONFIRMED)
+        # The person who recorded the bar can't confirm it this way.
+        with mock.patch(READ, return_value=read(self.line)):
+            response = self.client_for(self.executor).post(self.action(incident, "confirm_bar_evidence"), {
+                "evidence_reference": "AUR-1", "reason": "Security bar shown in Auriga"})
+        self.assertContains(response, "SAME_PERSON")
+        with mock.patch(READ, return_value=read(self.line)):
+            self.client_for(self.authoriser).post(self.action(incident, "confirm_bar_evidence"), {
+                "evidence_reference": "AUR-1", "reason": "Security bar shown in Auriga"})
+        incident.refresh_from_db()
+        self.assertEqual(incident.status, I.BARRED)
+
+    def test_page_shows_supplier_reads(self):
+        incident = self.barred()
+        page = self.client_for(self.executor).get(self.page(incident))
+        self.assertIn("supplier reads (evidence)", page.content.decode().lower())
 
     def test_unavailable_step_redirects_with_warning(self):
         incident = self.barred()
@@ -127,7 +161,7 @@ class IncidentAdminTests(TestCase):
         self.assertEqual(self.client_for(self.authoriser).get(self.action(incident, "execute_restore")).status_code,
                          403)
         self.client_for(self.executor).post(self.action(incident, "execute_restore"), {"ticket_reference": "OPS-R"})
-        with mock.patch(READ, return_value=read(status="Active", active=True)):
+        with mock.patch(READ, return_value=read(self.line, status="Active", active=True)):
             self.client_for(self.executor).post(self.action(incident, "confirm_restore"), {"confirm": "on"})
         incident.refresh_from_db()
         self.assertEqual(incident.status, I.RESTORED)
@@ -158,7 +192,7 @@ class IncidentAdminTests(TestCase):
         self.barred()
         url = reverse("admin:sim_change_assisted_replacement")
         self.assertEqual(self.client_for(self.qa).get(url).status_code, 403)
-        with mock.patch(READ, return_value=read()):
+        with mock.patch(READ, return_value=read(self.line)):
             response = self.client_for(self.agent).post(url, {
                 "line": str(self.line.uuid), "reason": "stolen", "note": "Customer called, ID procedure passed",
                 "line1": "1 High Street", "town": "London", "postcode": "SW1A 1AA",
@@ -169,7 +203,7 @@ class IncidentAdminTests(TestCase):
         self.assertEqual(case.replacement_reason, "stolen")
 
     def test_assisted_replacement_shows_address_errors(self):
-        with mock.patch(READ, return_value=read(status="Active", active=True)):
+        with mock.patch(READ, return_value=read(self.line, status="Active", active=True)):
             response = self.client_for(self.agent).post(reverse("admin:sim_change_assisted_replacement"), {
                 "line": str(self.line.uuid), "reason": "damaged", "note": "Card cracked",
             })
@@ -179,7 +213,7 @@ class IncidentAdminTests(TestCase):
 
     def test_assisted_replacement_refused_on_a_bar_not_yet_confirmed(self):
         self.reported()
-        with mock.patch(READ, return_value=read()):
+        with mock.patch(READ, return_value=read(self.line)):
             response = self.client_for(self.agent).post(reverse("admin:sim_change_assisted_replacement"), {
                 "line": str(self.line.uuid), "reason": "stolen", "note": "Customer called",
                 "line1": "1 High Street", "town": "London", "postcode": "SW1A 1AA",

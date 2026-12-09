@@ -259,6 +259,12 @@ class SecurityIncidentView(_CustomerView):
     ownership, an explicit confirmation and anti-abuse limits. No password
     re-entry and no SMS. The answer never says "barred" until the network has
     confirmed it. A second report returns the open incident (200).
+
+    Urgent self-service is OFF until its release gates pass (Handoff §02,
+    SIM_SECURITY_SELF_REPORT_ENABLED): POST then answers 403 ASSISTED_ONLY and
+    every response carries `help` (the assisted-only wording, the "not
+    recorded" wording and the support contact) so the frontend can show how
+    to reach our team from another phone.
     """
 
     throttle_classes = [UserRateThrottle, ScopedRateThrottle]
@@ -270,13 +276,15 @@ class SecurityIncidentView(_CustomerView):
     def get(self, request, line_id):
         line = self.own_line(request, line_id)
         incident = incidents.open_incident(line)  # a closed / withdrawn report is not shown
-        return _no_store(Response({"incident": presenter.incident_view(incident) if incident else None}))
+        return _no_store(Response({"incident": presenter.incident_view(incident) if incident else None,
+                                   "help": presenter.incident_help()}))
 
     def post(self, request, line_id):
         line = self.own_line(request, line_id)
         if request.data.get("confirm") is not True:
             return _no_store(Response({"code": "CONFIRMATION_REQUIRED",
-                                       "message": "Please confirm you want to report this SIM lost or stolen."},
+                                       "message": "Please confirm you want to report this SIM lost or stolen.",
+                                       "help": presenter.incident_help()},
                                       status=422))
         try:
             incident, created = incidents.report(
@@ -284,9 +292,12 @@ class SecurityIncidentView(_CustomerView):
                 channel="self_service", request=request,
             )
         except incidents.IncidentError as exc:
-            return _error(exc)
+            response = _error(exc)
+            response.data["help"] = presenter.incident_help()
+            return response
         code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
-        return _no_store(Response({"incident": presenter.incident_view(incident)}, status=code))
+        return _no_store(Response({"incident": presenter.incident_view(incident), "help": presenter.incident_help()},
+                                  status=code))
 
 
 class SimReplacementOptionsView(_CustomerView):

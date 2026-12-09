@@ -14,6 +14,7 @@ VIEW_ALL = [
     "view_supplierverificationevidence", "view_swapsimstock", "view_lineoperationlock",
     "view_simchangeplaneligibility", "view_couriercheck", "view_handoverexception",
     "view_linesecurityincident", "view_linesecurityincidentevent", "view_incidentcommand",
+    "view_incidentsupplierread",
 ]
 
 # Lost / stolen incidents (CT-004 V1.2 §4): a restore needs three different

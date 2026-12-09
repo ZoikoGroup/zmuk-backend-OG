@@ -19,12 +19,13 @@ from .helpers import TEST_KEYS, make_line, make_user
 READ = "apps.sim_change.services.supplier.read_line"
 ALERT = "core.notify.notify_team_of_security_incident"
 ON = override_settings(SIM_REPLACEMENT_MODE="on")
+SELF_REPORT_ON = override_settings(SIM_SECURITY_SELF_REPORT_ENABLED=True)
 ESIM_DEVICE = dict.fromkeys(quote.ESIM_DEVICE_CHECKS, True)
 
 
-def read(status="Active", active=True, ok=True):
+def read(status="Active", active=True, ok=True, sim_id=None):
     return LineRead(ok=ok, supplier_status=status, active=active, msisdn_matches=True,
-                    read_at=timezone.now(), correlation_id="rd-1")
+                    read_at=timezone.now(), correlation_id="rd-1", sim_id=sim_id)
 
 
 @TEST_KEYS
@@ -46,6 +47,7 @@ class ApiTestBase(TestCase):
                              {"reason": "stolen", "confirm": True, **body}, format="json")
 
 
+@SELF_REPORT_ON
 class SecurityIncidentApiTests(ApiTestBase):
     def test_needs_sign_in(self):
         self.assertEqual(APIClient().post(f"/api/v1/lines/{self.line.uuid}/security-incident/",
@@ -64,7 +66,7 @@ class SecurityIncidentApiTests(ApiTestBase):
         self.assertEqual(body["bar_status"], "PENDING")
         self.assertEqual(body["message"], presenter.INCIDENT_COPY["pending"])
         self.assertIsNone(body["bar_confirmed_at"])
-        self.assertEqual(body["contact"]["phone"], "020 7164 6399")
+        self.assertEqual(body["contact"]["phone"], "+44 207 164 6399")
         self.assertNotIn("risk_signals", body)
         self.assertNotIn("has been barred", body["message"])
 
@@ -78,8 +80,8 @@ class SecurityIncidentApiTests(ApiTestBase):
         ops = make_user("ops", staff=True)
         ops.user_permissions.add(Permission.objects.get(codename="execute_bar"))
         ops = type(ops).objects.get(pk=ops.pk)
-        incidents.record_bar_execution(incident, executor=ops, ticket_reference="OPS-1")
-        incidents.confirm_bar(incident, read=read(status="Suspended", active=False))
+        incidents.record_bar_execution(incident, executor=ops, ticket_reference="OPS-1", status_before_bar="active")
+        incidents.confirm_bar(incident, read=read(status="Suspended", active=False, sim_id=self.line.sim_id))
 
         body = self.api.get(f"/api/v1/lines/{self.line.uuid}/security-incident/").json()["incident"]
         self.assertEqual(body["bar_status"], "BARRED")
@@ -92,7 +94,8 @@ class SecurityIncidentApiTests(ApiTestBase):
 
     def test_no_incident(self):
         response = self.api.get(f"/api/v1/lines/{self.line.uuid}/security-incident/")
-        self.assertEqual(response.json(), {"incident": None})
+        self.assertIsNone(response.json()["incident"])
+        self.assertTrue(response.json()["help"]["self_report_available"])
 
     def test_withdrawn_report_is_not_shown_as_pending(self):
         self.report()
@@ -100,8 +103,30 @@ class SecurityIncidentApiTests(ApiTestBase):
         agent.user_permissions.add(Permission.objects.get(codename="report_security_incident"))
         agent = type(agent).objects.get(pk=agent.pk)
         incidents.withdraw(LineSecurityIncident.objects.get(), actor=agent, reason="Found it")
-        self.assertEqual(self.api.get(f"/api/v1/lines/{self.line.uuid}/security-incident/").json(),
-                         {"incident": None})
+        self.assertIsNone(self.api.get(f"/api/v1/lines/{self.line.uuid}/security-incident/").json()["incident"])
+
+
+class AssistedOnlyApiTests(ApiTestBase):
+    """G1: urgent self-service is off by default."""
+
+    def test_report_is_refused_with_the_contact_details(self):
+        response = self.report()
+        self.assertEqual((response.status_code, response.json()["code"]), (403, "ASSISTED_ONLY"))
+        body = response.json()
+        self.assertEqual(body["message"], presenter.INCIDENT_COPY["assisted_only"])
+        self.assertFalse(body["help"]["self_report_available"])
+        self.assertEqual(body["help"]["contact"]["phone"], "+44 207 164 6399")
+        self.assertEqual(body["help"]["contact"]["tel"], "+442071646399")
+        self.assertIsNone(body["help"]["contact"]["after_hours"])
+        self.assertTrue(body["help"]["contact"]["after_hours_note"])
+        self.assertEqual(body["help"]["not_recorded_message"], presenter.INCIDENT_COPY["not_recorded"])
+        self.assertFalse(LineSecurityIncident.objects.exists())
+
+    def test_get_tells_the_frontend_self_report_is_off(self):
+        body = self.api.get(f"/api/v1/lines/{self.line.uuid}/security-incident/").json()
+        self.assertIsNone(body["incident"])
+        self.assertFalse(body["help"]["self_report_available"])
+        self.assertIn("contact our team from another phone", body["help"]["assisted_message"])
 
 
 class ReplacementOptionsApiTests(ApiTestBase):
@@ -117,7 +142,7 @@ class ReplacementOptionsApiTests(ApiTestBase):
         self.assertEqual(reader.call_count, 1)  # one supplier read for every reason
         self.assertEqual([r["reason"] for r in body["reasons"]], ["damaged", "lost", "stolen", "other"])
         self.assertTrue(all(r["requires_assistance"] and not r["available"] for r in body["reasons"]))
-        self.assertEqual(body["contact"]["phone"], "020 7164 6399")
+        self.assertEqual(body["contact"]["phone"], "+44 207 164 6399")
 
     @ON
     def test_on_mode_offers_damaged_and_deleted_esim(self):

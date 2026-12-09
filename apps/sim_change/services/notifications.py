@@ -9,7 +9,7 @@ Replacement cases (CT-004) get the same alerts with replacement wording.
 
 Lost / stolen reports (`send_incident`): report received ("pending" copy),
 bar confirmed by the network ("confirmed" copy + billing note) and service
-restored, all with the Contact Us details.
+restored, all with the support contact details (core/contact.py).
 
 `transitions.transition` schedules these after the database change commits.
 Emails contain the masked number only — never ICCIDs, IMSIs or activation
@@ -34,7 +34,7 @@ from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
 from ..models import SimTypeChangeCase, SimTypeChangeEvent, StatusSource
-from .presenter import CONTACT, COPY, INCIDENT_COPY, REPLACEMENT_COPY, _uk_time, mask_msisdn
+from .presenter import COPY, INCIDENT_COPY, REPLACEMENT_COPY, _uk_time, contact, mask_msisdn
 from .transitions import TransitionError
 
 logger = logging.getLogger("apps.sim_change")
@@ -109,8 +109,9 @@ REPLACEMENT_NOTICES = {
 STILL_BARRED = ("Your service stays barred after a lost or stolen report until we restore it with you securely. "
                 "We'll contact you to do this.")
 
-# Lost / stolen report (CT-004 V1.2 §2, §3, §5). Customer copy for "pending"
-# and "confirmed" is the CTO-approved wording.
+# Lost / stolen report. Customer copy for "pending" and "confirmed" is the
+# CTO wording from the Lost SIM Engineering Handoff §02. Nothing is sent for
+# an unconfirmed or refused bar.
 INCIDENT_NOTICES = {
     "reported": {
         "subject": "We've received your lost or stolen SIM report",
@@ -238,7 +239,7 @@ def send_incident(incident_id: int, kind: str) -> bool:
             "direction": "",
             "reference": incident.reference,
             "report_url": "",
-            "contact": CONTACT,
+            "contact": contact(),
         }, recipient)
     try:
         incident.events.create(

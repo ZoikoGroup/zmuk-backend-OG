@@ -95,6 +95,7 @@ from .serializers import (
 )
 from . import services
 from . import reactivation as reactivation_service
+from . import security_hold
 
 logger = logging.getLogger("apps.recharge")
 
@@ -278,6 +279,15 @@ class ValidatePhoneView(APIView):
         else:
             message = f"Phone number found. Current status: {sim_status}."
 
+        # Security hold (CT-004 G8): a lost / stolen or replaced SIM is never
+        # offered a recharge. The reason is not shown.
+        hold_code = None
+        if security_hold.blockers(sim_serial=sim_serial, msisdn=phone):
+            hold_code = security_hold.CODE
+            rechargeable = False
+            needs_reactivation = False
+            message = security_hold.customer_message()
+
         # ── Step 5: Sync local DB (cache, not source of truth) ───────────
         try:
             variants = phone_variants(phone, country_code="44")
@@ -313,6 +323,7 @@ class ValidatePhoneView(APIView):
 
         response_payload = {
             "success": True,
+            "code": hold_code,
             "message": message,
             "sim": SimDetailSerializer(sim_data).data,
             "sim_serial": sim_serial,
@@ -479,6 +490,10 @@ class CreateRechargeView(APIView):
         amount_pence = data["_amount_pence"]
         product = data.get("_product")
 
+        if security_hold.blockers(sim_serial=data.get("sim_serial", "") or "", msisdn=data["msisdn"],
+                                  sim_iccid=data.get("sim_iccid", "") or ""):
+            return Response(security_hold.refusal_payload(), status=status.HTTP_409_CONFLICT)
+
         order = RechargeOrder.objects.create(
             module=data["module"],
             msisdn=data["msisdn"],
@@ -565,6 +580,10 @@ class CreatePaymentIntentView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        if security_hold.blockers(sim_serial=data.get("sim_serial", "") or "", msisdn=data["msisdn"],
+                                  sim_iccid=data.get("sim_iccid", "") or ""):
+            return Response(security_hold.refusal_payload(), status=status.HTTP_409_CONFLICT)
+
         order = RechargeOrder.objects.create(
             module=data["module"],
             msisdn=data["msisdn"],
@@ -618,6 +637,29 @@ class CreatePaymentIntentView(APIView):
 
 # ── Inline Payment: Confirm + Reactivate ─────────────────────────────────
 
+
+def _send_receipt_unless_held(order):
+    """The receipt promises a reactivation, so a security-held order gets none:
+    the customer is told on screen to call us and Operations follow up."""
+    if order.status == RechargeOrder.STATUS_ON_HOLD_SECURITY:
+        logger.info("Recharge %s held: no receipt sent", order.order_ref)
+        return
+    _send_recharge_receipt(order)
+
+
+def _held_payload(payload):
+    """Paid, but held for Operations by a security hold (CT-004 G8). The
+    customer is told to call us; the reason is not shown."""
+    payload = dict(payload)
+    payload.update({
+        "success": True,
+        "code": security_hold.CODE,
+        "message": security_hold.paid_message(),
+        "reactivation_pending": False,
+    })
+    return payload
+
+
 class ConfirmPaymentView(APIView):
     """POST /api/recharge/confirm/
 
@@ -659,6 +701,8 @@ class ConfirmPaymentView(APIView):
         # Already finished (webhook got here first) — return the same shape.
         if order.status == RechargeOrder.STATUS_COMPLETED:
             return Response(self._success_payload(order))
+        if order.status == RechargeOrder.STATUS_ON_HOLD_SECURITY:
+            return Response(_held_payload(self._success_payload(order)))
 
         # ── Verify with Stripe ──
         try:
@@ -722,6 +766,9 @@ class ConfirmPaymentView(APIView):
         order.refresh_from_db()
         payload = self._success_payload(order, attempt)
 
+        if order.status == RechargeOrder.STATUS_ON_HOLD_SECURITY:
+            return Response(_held_payload(payload))
+
         # Payment succeeded even if reactivation did not — say so plainly
         # rather than telling the customer the whole thing failed.
         if attempt and attempt.status != "success":
@@ -782,6 +829,8 @@ class ConfirmBySessionView(APIView):
         if order.status == RechargeOrder.STATUS_COMPLETED:
             attempt = order.reactivation_attempts.order_by("-updated_at").first()
             return Response(self._success_payload(order, attempt))
+        if order.status == RechargeOrder.STATUS_ON_HOLD_SECURITY:
+            return Response(_held_payload(self._success_payload(order)))
 
         if not order.stripe_session_id:
             return Response({"success": False, "message": "No session found for this order."}, status=400)
@@ -813,9 +862,6 @@ class ConfirmBySessionView(APIView):
         if first_time_paid:
             _notify_team_of_recharge(order)
 
-        # Send receipt email to customer
-        _send_recharge_receipt(order)
-
         # Trigger reactivation
         attempt = None
         if order.sim_serial:
@@ -824,6 +870,11 @@ class ConfirmBySessionView(APIView):
             except Exception:
                 logger.exception("Reactivation error for %s", order_ref)
 
+        # Receipt after the outcome is known: a held order gets none (CT-004 G8).
+        order.refresh_from_db()
+        _send_receipt_unless_held(order)
+        if order.status == RechargeOrder.STATUS_ON_HOLD_SECURITY:
+            return Response(_held_payload(self._success_payload(order, attempt)))
         return Response(self._success_payload(order, attempt))
 
     def _success_payload(self, order, attempt=None):
@@ -886,15 +937,14 @@ def stripe_webhook(request):
 
             logger.info("Payment confirmed for %s — triggering reactivation", order.order_ref)
 
-            # Send receipt email to customer
-            _send_recharge_receipt(order)
-
             # ── TRIGGER TRANSATEL REACTIVATION ──
             if order.sim_serial:
                 try:
                     attempt = reactivation_service.reactivate_for_order(order)
                     if attempt and attempt.status == "success":
                         logger.info("Reactivation succeeded for %s", order.order_ref)
+                    elif attempt and attempt.status == "security_hold":
+                        logger.warning("Recharge %s held for Operations: security hold", order.order_ref)
                     else:
                         logger.warning(
                             "Reactivation not successful for %s (status=%s). Will retry.",
@@ -915,6 +965,10 @@ def stripe_webhook(request):
                 order.status = RechargeOrder.STATUS_COMPLETED
                 order.completed_at = timezone.now()
                 order.save(update_fields=["status", "completed_at", "updated_at"])
+
+            # Receipt after the outcome is known: a held order gets none (CT-004 G8).
+            order.refresh_from_db()
+            _send_receipt_unless_held(order)
 
     elif etype in ("checkout.session.expired", "checkout.session.async_payment_failed"):
         session = event["data"]["object"]
