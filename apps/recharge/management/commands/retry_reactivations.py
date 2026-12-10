@@ -18,5 +18,6 @@ class Command(BaseCommand):
         results = retry_failed_reactivations(limit=options["limit"])
         self.stdout.write(self.style.SUCCESS(
             f"Retries complete: {results['succeeded']} succeeded, "
-            f"{results['failed']} failed, {results['skipped']} skipped."
+            f"{results['failed']} failed, {results['skipped']} skipped, "
+            f"{results['held']} held for a security hold."
         ))

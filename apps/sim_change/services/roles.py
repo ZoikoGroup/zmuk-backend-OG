@@ -12,14 +12,23 @@ from django.contrib.auth.models import Group, Permission
 VIEW_ALL = [
     "view_simtypechangecase", "view_simtypechangeevent", "view_stepupgrant", "view_providercommand",
     "view_supplierverificationevidence", "view_swapsimstock", "view_lineoperationlock",
-    "view_simchangeplaneligibility",
+    "view_simchangeplaneligibility", "view_couriercheck", "view_handoverexception",
+    "view_linesecurityincident", "view_linesecurityincidentevent", "view_incidentcommand",
+    "view_incidentsupplierread",
 ]
 
+# Lost / stolen incidents (CT-004 V1.2 §4): a restore needs three different
+# people: Security requests it, a Network Ops Authoriser authorises it and a
+# Network Ops Executor carries it out. The services enforce "different person".
 ROLES = {
-    "SIM change: Security Support Agent": ["verify_customer", "manage_cases"] + VIEW_ALL,
-    "SIM change: Network Ops Authoriser": ["authorise_swap", "manage_stock", "manage_fulfilment"] + VIEW_ALL,
-    "SIM change: Network Ops Executor": ["execute_swap", "manage_fulfilment"] + VIEW_ALL,
-    "SIM change: Security / Fraud": ["approve_verification", "review_fraud", "manage_cases"] + VIEW_ALL,
+    "SIM change: Security Support Agent": ["verify_customer", "manage_cases", "report_security_incident"]
+    + VIEW_ALL,
+    "SIM change: Network Ops Authoriser": ["authorise_swap", "manage_stock", "manage_fulfilment",
+                                           "check_courier", "execute_bar", "authorise_restore"] + VIEW_ALL,
+    "SIM change: Network Ops Executor": ["execute_swap", "manage_fulfilment", "check_courier",
+                                         "execute_bar", "execute_restore"] + VIEW_ALL,
+    "SIM change: Security / Fraud": ["approve_verification", "review_fraud", "manage_cases",
+                                     "report_security_incident", "request_restore"] + VIEW_ALL,
     "SIM change: QA / Audit": VIEW_ALL,
 }
 

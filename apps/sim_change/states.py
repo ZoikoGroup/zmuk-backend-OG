@@ -48,7 +48,8 @@ MAIN_FLOW = {
 }
 
 # Any open status may go to these; they resume to `held_from_status`.
-ANY_OPEN_TO = {S.HOLD_FRAUD, S.SUPPORT_REQUIRED, S.RECONCILIATION_REQUIRED}
+# HOLD_REVIEW (CT-004 V1.2 §5 D) resumes only through a two-person exception.
+ANY_OPEN_TO = {S.HOLD_FRAUD, S.SUPPORT_REQUIRED, S.RECONCILIATION_REQUIRED, S.HOLD_REVIEW}
 
 # Statuses where the swap has not been executed at the supplier yet.
 PRE_SUBMISSION = {

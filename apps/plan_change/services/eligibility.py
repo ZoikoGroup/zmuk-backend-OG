@@ -85,6 +85,8 @@ def line_block(line, mode: str) -> tuple[str, str] | None:
     """Why this line can't change plan at all right now, or None."""
     if line.status != Line.Status.ACTIVE:
         return _LINE_STATUS_BLOCKS.get(line.status, NOT_ACTIVE)
+    if line_lock.security_hold(line) is not None:  # lost / stolen report (CT-004)
+        return "line_security_hold", line_lock.SECURITY_HOLD_MESSAGE
     if open_request(line, mode == DRY_RUN) is not None:
         return CHANGE_SCHEDULED
     held = line_lock.current_lock(line)

@@ -30,6 +30,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from apps.add_line.models import SimType, Term
+from core.contact import phone as support_phone
 
 from django.db.models import Q
 
@@ -457,7 +458,7 @@ def render_information(c: dict) -> bytes:
 
 
 _ISSUER = ("Issued by Zoiko Mobile UK Ltd (trading as Zoiko Mobile UK), company no. 16564980; "
-           "167–169 Great Portland Street, 5th Floor, London W1W 5PF. Support: 020 7164 6399 • "
+           f"167–169 Great Portland Street, 5th Floor, London W1W 5PF. Support: {support_phone()} • "
            "info@zoikomobile.co.uk.")
 
 

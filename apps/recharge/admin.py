@@ -1,4 +1,4 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 
 from .models import RechargeModule, RechargeOrder, RechargeProduct, ReactivationAttempt, TransatelLog
 
@@ -35,6 +35,23 @@ class RechargeOrderAdmin(admin.ModelAdmin):
         "order_ref", "stripe_session_id", "stripe_payment_intent_id",
         "created_at", "updated_at", "paid_at", "completed_at",
     ]
+    actions = ["release_security_hold"]
+
+    @admin.action(description="Release security hold (checks the hold again; no override)",
+                  permissions=["change"])
+    def release_security_hold(self, request, queryset):
+        from .reactivation import ReleaseRefused, release_security_hold
+
+        for order in queryset:
+            try:
+                attempt = release_security_hold(order)
+            except ReleaseRefused as exc:
+                self.message_user(request, str(exc), level=messages.ERROR)
+                continue
+            order.refresh_from_db()
+            outcome = attempt.status if attempt else "no SIM to reactivate"
+            self.message_user(request, f"{order.order_ref} released: {order.get_status_display()} ({outcome}).",
+                              level=messages.SUCCESS)
 
     @admin.display(description="Reactivation")
     def reactivation_status_display(self, obj):

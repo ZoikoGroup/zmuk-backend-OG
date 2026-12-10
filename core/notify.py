@@ -116,7 +116,14 @@ def notify_team_of_sim_problem(order_ref, customer_email, status_label, detail, 
         return False
 
 
-def _send_ops_alert(subject, lines, log_ref):
+def security_recipients():
+    """SECURITY_ALERT_EMAIL (comma-separated), else the Operations mailbox."""
+    raw = getattr(settings, "SECURITY_ALERT_EMAIL", "") or ""
+    found = [a.strip() for a in str(raw).replace(";", ",").split(",") if a.strip()]
+    return found or purchase_recipients()
+
+
+def _send_ops_alert(subject, lines, log_ref, recipients=None):
     """Send one Operations alert. Never raises.
 
     Operations alerts carry references only, never customer contact details,
@@ -126,7 +133,7 @@ def _send_ops_alert(subject, lines, log_ref):
     try:
         from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "noreply@zoikomobile.co.uk"
         EmailMessage(subject=subject, body="\n".join(lines), from_email=from_email,
-                     to=purchase_recipients()).send(fail_silently=False)
+                     to=recipients or purchase_recipients()).send(fail_silently=False)
         return True
     except Exception:
         logger.exception("Could not send Operations alert for %s", log_ref)
@@ -280,4 +287,104 @@ def notify_team_of_stuck_lock(line_ref, operation, reference, held_hours):
             "This is an automatic notification from the Zoiko Mobile backend.",
         ],
         line_ref,
+    )
+
+
+def notify_team_of_security_incident(incident_ref, line_ref, headline, details=()):
+    """Email the team about a lost / stolen SIM incident that needs action
+    (bar to carry out, bar outcome unknown, in-flight change to reconcile…).
+    References only, no customer details. Never raises."""
+    return _send_ops_alert(
+        f"URGENT: {_clean(headline)} ({_clean(incident_ref)})",
+        [
+            f"{_clean(headline)}.",
+            "",
+            f"Incident: {_clean(incident_ref)}",
+            f"Line: {_clean(line_ref)}",
+            *[_clean(d) for d in details],
+            "",
+            "A lost or stolen SIM bar takes priority over every other change on the line. Do not lift a bar "
+            "or resend a supplier action without the incident's own two-person steps.",
+            "Find it in Django admin: Sim change > Line security incidents.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        incident_ref,
+    )
+
+
+def notify_security_of_unusual_session(incident_ref, line_ref, signals=()):
+    """Email Security that a self-service lost / stolen report came from an
+    unusual session (CT-004 handoff §03). The report itself goes ahead; this
+    asks Security to review who made it. References only. Never raises."""
+    return _send_ops_alert(
+        f"SECURITY REVIEW: unusual session on a lost / stolen report ({_clean(incident_ref)})",
+        [
+            "A lost or stolen SIM report was made from a session that needs a Security review.",
+            "The report was accepted and the emergency bar is going ahead as normal; do not delay it.",
+            "",
+            f"Incident: {_clean(incident_ref)}",
+            f"Line: {_clean(line_ref)}",
+            "Signals:",
+            *[f"- {_clean(s)}" for s in signals],
+            "",
+            "Check whether the account holder made this report. Consider signing the account out of all devices.",
+            "Find it in Django admin: Sim change > Line security incidents.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        incident_ref,
+        recipients=security_recipients(),
+    )
+
+
+def notify_security_of_new_sim_state(incident_ref, line_ref, state, supplier_status, read_ref):
+    """Email Security and Operations that after a lost / stolen SIM swap the
+    replacement SIM is NOT barred (or couldn't be read) (CT-004 G10).
+    References only. Never raises."""
+    recipients = list(dict.fromkeys(security_recipients() + purchase_recipients()))
+    headline = ("the replacement SIM is ACTIVE" if state == "active"
+                else "the replacement SIM's state could not be read")
+    return _send_ops_alert(
+        f"SECURITY CHECK NOW: after a lost / stolen swap {headline} ({_clean(incident_ref)})",
+        [
+            f"After the SIM swap on a lost / stolen line, {headline}.",
+            "We expected the bar to carry over to the new SIM. If the new SIM is working, service is live "
+            "without the three-person restore.",
+            "",
+            f"Incident: {_clean(incident_ref)}",
+            f"Line: {_clean(line_ref)}",
+            f"Supplier status of the new SIM: {_clean(supplier_status) or 'unknown'}",
+            f"Supplier read: {_clean(read_ref)}",
+            "",
+            "Check the new SIM in Auriga now. Unless the account holder is verified and the account recovered, "
+            "ask Network Ops to bar it, and record what was done on the incident.",
+            "Find it in Django admin: Sim change > Line security incidents.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        incident_ref,
+        recipients=recipients,
+    )
+
+
+def notify_ops_of_held_recharge(order_ref, reasons=()):
+    """Email Operations and Security that a paid recharge was held because the
+    SIM is on a security hold (lost / stolen, or replaced). Nothing was sent
+    to Transatel. References only. Never raises."""
+    recipients = list(dict.fromkeys(purchase_recipients() + security_recipients()))
+    return _send_ops_alert(
+        f"ACTION NEEDED: paid recharge held for a security hold ({_clean(order_ref)})",
+        [
+            "A recharge was paid for a SIM that is on a security hold, so the SIM was NOT reactivated.",
+            "Nothing was sent to Transatel and nothing was refunded.",
+            "",
+            f"Recharge order: {_clean(order_ref)}",
+            "Reasons:",
+            *[f"- {_clean(r)}" for r in reasons],
+            "",
+            "Decide what happens to the payment (for example a refund in Stripe), then record it on the order.",
+            "Do not reactivate the SIM while the lost / stolen incident is open.",
+            "Find it in Django admin: Recharge > Recharge orders (status: On hold - security).",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        order_ref,
+        recipients=recipients,
     )

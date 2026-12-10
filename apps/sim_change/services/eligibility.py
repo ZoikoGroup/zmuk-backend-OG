@@ -41,7 +41,11 @@ RISK_FOR_CHANGE = {
     K.DELIVERY_ADDRESS_CHANGED: "RECENT_ADDRESS_CHANGE",
     K.BILLING_ADDRESS_CHANGED: "RECENT_ADDRESS_CHANGE",
 }
-HIGH_RISK_FLAGS = set(RISK_FOR_CHANGE.values()) | {"LEGACY_CLAIMED_LINE", "REPEATED_REQUESTS"}
+# The last two only come from replacements (services.replacement): a lost /
+# stolen replacement, or one opened by an agent while the account is under review.
+HIGH_RISK_FLAGS = set(RISK_FOR_CHANGE.values()) | {
+    "LEGACY_CLAIMED_LINE", "REPEATED_REQUESTS", "LOST_STOLEN_REPLACEMENT", "ACCOUNT_UNDER_REVIEW",
+}
 REPEAT_WINDOW = timedelta(days=30)
 REPEAT_LIMIT = 3
 REVIEW_WINDOW = timedelta(days=30)
@@ -58,6 +62,7 @@ MESSAGES = {
     "OPEN_REQUEST": "You already have a SIM type change in progress for this number.",
     "LINE_OPERATION_IN_PROGRESS": f"Another change is already in progress on this number. {line_lock.SUPPORT_ROUTE}",
     "PORT_IN_PROGRESS": line_lock.PORT_IN_PROGRESS_MESSAGE,
+    "LINE_SECURITY_HOLD": line_lock.SECURITY_HOLD_MESSAGE,
     "ACCOUNT_UNDER_REVIEW": "We've paused changes to protect your account. Please contact our security support team.",
 }
 
@@ -138,11 +143,15 @@ def assess(user, line, *, to_type: str | None = None, read_supplier: bool = True
     if line.status != Line.Status.ACTIVE:
         result.blocked.append("LINE_NOT_ACTIVE")
 
+    if line_lock.security_hold(line) is not None:  # lost / stolen report (CT-004)
+        result.blocked.append("LINE_SECURITY_HOLD")
+
     result.open_case = SimTypeChangeCase.objects.filter(line=line).exclude(
         status__in=SimTypeChangeCase.TERMINAL_STATUSES
     ).first()
     if result.open_case is not None:
-        result.blocked.append("OPEN_REQUEST")
+        # A CT-004 replacement open on the line is "another change", not a type change.
+        result.blocked.append("LINE_OPERATION_IN_PROGRESS" if result.open_case.is_replacement else "OPEN_REQUEST")
     else:
         held = line_lock.current_lock(line)
         if held is not None:

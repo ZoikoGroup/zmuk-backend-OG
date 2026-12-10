@@ -14,7 +14,9 @@ from django.utils.safestring import mark_safe
 
 from . import credentials, supplier_switch
 from .csv_import import CsvImportError, import_sims
-from .models import Order, Sim, SimReservation, SupplierWriteSwitch, SupplierWriteSwitchChange
+from .models import (
+    Order, Sim, SimNetworkAction, SimReservation, SupplierWriteSwitch, SupplierWriteSwitchChange,
+)
 
 
 class CsvImportForm(forms.Form):
@@ -416,6 +418,27 @@ class SupplierWriteSwitchChangeAdmin(admin.ModelAdmin):
     list_filter = ("switch", "enabled")
     readonly_fields = ("switch", "previous", "enabled", "reason", "reference", "changed_by",
                        "changed_by_name", "changed_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(SimNetworkAction)
+class SimNetworkActionAdmin(admin.ModelAdmin):
+    """Read-only audit of staff reactivate / suspend requests (CT-004 G8 / F3)."""
+
+    list_display = ["created_at", "action", "iccid_masked", "requested_by_name", "ticket_reference", "outcome"]
+    list_filter = ["action", "outcome"]
+    search_fields = ["iccid_masked", "requested_by_name", "ticket_reference"]
+
+    def get_readonly_fields(self, request, obj=None):
+        return [f.name for f in self.model._meta.fields]
 
     def has_add_permission(self, request):
         return False

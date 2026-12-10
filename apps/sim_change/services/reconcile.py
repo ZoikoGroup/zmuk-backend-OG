@@ -104,11 +104,16 @@ def check_case(case: SimTypeChangeCase, *, reason: str = "scheduled") -> str:
             return "reconciliation"
         return "unknown"
 
-    if evidence.binding_confirmed:
+    if supplier.binding_proven(case, evidence):
         _cut_over(case, evidence)
         return "confirmed"
 
-    if evidence.old_serial_detached and not (evidence.current_serial_is_target and evidence.service_active):
+    # A lost / stolen replacement's new SIM is expected to be barred, so a
+    # number that moved to a barred new SIM isn't a split. An unknown state is.
+    new_sim_ok = evidence.service_active or (
+        (evidence.checks or {}).get("new_sim_state") == supplier.NEW_SIM_BARRED
+        and supplier.security_replacement(case))
+    if evidence.old_serial_detached and not (evidence.current_serial_is_target and new_sim_ok):
         _to_reconciliation(case, "old SIM no longer bound but the new SIM isn't confirmed", trigger=reason,
                            evidence=evidence.pk)
         logger.critical("SIM type change %s: possible partial cutover (evidence %s); customer may have no service",

@@ -48,12 +48,51 @@ class QuoteError(TransitionError):
     pass
 
 
+# Replacement (CT-004): no charge in Phase 1 (CTO v1.1 Q5).
+NO_CHARGE = {
+    "status": "NO_CHARGE",
+    "amount": "0.00",
+    "currency": "GBP",
+    "message": "There's no charge for a replacement SIM.",
+}
+
+REPLACEMENT_REQUIREMENTS = {
+    "esim": [
+        "Check your phone supports eSIM and is unlocked.",
+        "Have reliable Wi-Fi when you install the new eSIM.",
+        "Your old eSIM stops working once the new one is connected.",
+    ],
+    "psim": [
+        "We'll send a replacement SIM card to your UK delivery address.",
+        "Tell us when it arrives. Your old SIM stops working once the new one is connected.",
+        "Keep another way to contact us in case service is briefly interrupted.",
+    ],
+}
+
+
 def device_problems(to_type: str, device: dict) -> list:
     checks = ESIM_DEVICE_CHECKS if to_type == "esim" else PSIM_DEVICE_CHECKS
     return [c for c in checks if (device or {}).get(c) is not True]
 
 
 def _content(assessment, expires_at: str) -> dict:
+    if getattr(assessment, "case_kind", "TYPE_CHANGE") == "REPLACEMENT":
+        return {
+            "quote_version": QUOTE_VERSION,
+            "case_kind": "REPLACEMENT",
+            "reason": assessment.reason,
+            "line_id": str(assessment.line.uuid),
+            "target_type": assessment.target_type,
+            "direction": assessment.direction,
+            "charge": NO_CHARGE,
+            "delivery": (
+                {"method": "courier", "tracking": "provided when dispatched", "sla": None}
+                if assessment.target_type == "psim" else None
+            ),
+            "requirements": REPLACEMENT_REQUIREMENTS[assessment.target_type],
+            "expires_at": expires_at,
+        }
+    # Type change (CT-005): unchanged, so quotes already issued still verify.
     return {
         "quote_version": QUOTE_VERSION,
         "line_id": str(assessment.line.uuid),

@@ -102,7 +102,9 @@ class FlowTests(TestCase):
         self.assertEqual(case.dispatched_by, self.staff.authoriser)
         for stamp in ("approved_at", "supplier_submitted_at", "binding_confirmed_at", "service_ready_at", "closed_at"):
             self.assertIsNotNone(getattr(case, stamp), stamp)
-        self.assertEqual(case.version, case.events.exclude(kind__startswith="command_").count())
+        # Audit-only events (supplier commands, courier checks) don't change the case version.
+        state_events = case.events.exclude(kind__startswith="command_").exclude(kind="courier_check_recorded")
+        self.assertEqual(case.version, state_events.count())
         self.assertFalse(LineOperationLock.objects.filter(line=line, released_at__isnull=True).exists())
 
     def test_physical_to_esim_follows_uk_sequence(self):
@@ -158,7 +160,7 @@ class PhysicalFulfilmentTests(TestCase):
         from apps.sim_change.services import commands
         with self.assertRaises(TransitionError) as ctx:
             commands.authorise_swap(case, authoriser=self.staff.authoriser)
-        self.assertEqual(ctx.exception.code, "RECEIPT_NOT_CONFIRMED")
+        self.assertEqual(ctx.exception.code, "HANDOVER_NOT_PROVEN")
         self.assertFalse(ProviderCommand.objects.exists())  # rolled back with the refused transition
 
     def test_customer_can_only_confirm_receipt(self):

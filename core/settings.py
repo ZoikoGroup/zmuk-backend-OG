@@ -290,6 +290,9 @@ REST_FRAMEWORK = {
         "sim_change_report": "10/hour",
         "sim_change_esim_access": "5/hour",
         "sim_change_report_link": "20/hour",
+        # Lost / stolen self-report (CT-004 V1.2 §6 anti-abuse; plus a daily
+        # per-customer limit in services.incidents).
+        "sim_security_report": "10/hour",
         # Change or upgrade plan (apps.plan_change).
         "plan_change_quote": "30/hour",
         "plan_change_create": "10/hour",
@@ -638,6 +641,47 @@ SIM_CHANGE_EVIDENCE_MAX_AGE_MINUTES = int(os.getenv("SIM_CHANGE_EVIDENCE_MAX_AGE
 #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 SIM_CHANGE_FINGERPRINT_KEY = os.getenv("SIM_CHANGE_FINGERPRINT_KEY", "")
 SIM_CHANGE_ENCRYPTION_KEY = os.getenv("SIM_CHANGE_ENCRYPTION_KEY", "")
+
+# =============================================================================
+# CT-004 LOST / STOLEN SIM (apps.sim_change incidents) — Engineering Handoff
+# =============================================================================
+
+# The one support contact record every customer message reads (core/contact.py).
+# Number given by the CTO (9 Dec 2026). Bank holidays, after-hours route and
+# review owner stay empty until CX and Network Ops approve them (handoff §02).
+SUPPORT_CONTACT = {
+    "phone": os.getenv("SUPPORT_PHONE", "+44 207 164 6399"),
+    "tel": os.getenv("SUPPORT_PHONE_TEL", "+442071646399"),
+    "hours": os.getenv("SUPPORT_HOURS", "Mon–Fri 08:00–20:00; Sat 09:00–17:00 UK time"),
+    "url": os.getenv("SUPPORT_CONTACT_URL", "https://zoikomobile.co.uk/contact-us"),
+    "email": os.getenv("SUPPORT_EMAIL", "info@zoikomobile.co.uk"),
+    "bank_holidays": os.getenv("SUPPORT_BANK_HOLIDAYS", ""),
+    "after_hours": os.getenv("SUPPORT_AFTER_HOURS", ""),
+    "review_owner": os.getenv("SUPPORT_CONTACT_OWNER", ""),
+}
+
+# Signed-in customers reporting a lost / stolen SIM themselves. OFF until its
+# release gates pass (handoff §02): reports then go through our team.
+SIM_SECURITY_SELF_REPORT_ENABLED = os.getenv("SIM_SECURITY_SELF_REPORT_ENABLED", "False") == "True"
+# Restores after a bar (three people + a fresh read). OFF by default.
+SIM_SECURITY_RESTORE_ENABLED = os.getenv("SIM_SECURITY_RESTORE_ENABLED", "False") == "True"
+
+# Supplier statuses that prove a bar on their own, and statuses ("suspended")
+# that count only when the line was active before the report and before the
+# bar (a suspension for another reason must never read as "barred").
+SECURITY_BAR_SUPPLIER_STATUSES = [
+    s.strip() for s in os.getenv("SECURITY_BAR_SUPPLIER_STATUSES", "barred").split(",") if s.strip()
+]
+SECURITY_BAR_SUSPENDED_STATUSES = [
+    s.strip() for s in os.getenv("SECURITY_BAR_SUSPENDED_STATUSES", "suspended").split(",") if s.strip()
+]
+# A supplier read older than this can't confirm a bar or restore.
+SECURITY_BAR_READ_MAX_AGE_MINUTES = int(os.getenv("SECURITY_BAR_READ_MAX_AGE_MINUTES", "5"))
+# A self-service report from a login this new is flagged to Security.
+SECURITY_NEW_SESSION_MINUTES = int(os.getenv("SECURITY_NEW_SESSION_MINUTES", "15"))
+# Security team mailbox for unusual-session reviews (comma-separated);
+# empty = the Operations alert mailbox.
+SECURITY_ALERT_EMAIL = os.getenv("SECURITY_ALERT_EMAIL", "")
 
 # Account security events (apps.security): changes before this date weren't
 # recorded, so a risk check covering earlier dates reports "history

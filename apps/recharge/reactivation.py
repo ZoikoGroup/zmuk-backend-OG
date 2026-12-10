@@ -25,6 +25,7 @@ from apps.sims.transatel.client import APIClient
 from apps.sims.transatel.config import get_config
 from apps.sims.models import Sim
 
+from . import security_hold
 from .models import ReactivationAttempt, RechargeOrder, TransatelLog
 from .serializers import mask_identifier
 
@@ -140,6 +141,13 @@ def reactivate_for_order(order: RechargeOrder, force=False):
         logger.info("Order %s already reactivated — skipping", order.order_ref)
         return attempt
 
+    # Security hold (CT-004 G8): a lost / stolen or replaced SIM is never
+    # switched back on by a recharge. Checked on every call (browser confirm,
+    # webhook, retry), before anything is sent. Held for Operations.
+    reasons = security_hold.order_blockers(order)
+    if reasons or attempt.status == ReactivationAttempt.STATUS_SECURITY_HOLD:
+        return _hold_for_security(order, attempt, reasons)
+
     # Max attempts guard
     if attempt.attempts >= MAX_ATTEMPTS and not force:
         logger.error("Order %s hit max reactivation attempts (%d)", order.order_ref, MAX_ATTEMPTS)
@@ -234,14 +242,66 @@ def reactivate_for_order(order: RechargeOrder, force=False):
     return attempt
 
 
+def _hold_for_security(order, attempt, reasons):
+    """Hold a paid order whose SIM is on a security hold. Nothing is sent to
+    Transatel; Operations are alerted once. Stays held until Operations
+    release it (`release_security_hold`)."""
+    first_time = attempt.status != ReactivationAttempt.STATUS_SECURITY_HOLD
+    if first_time:
+        attempt.status = ReactivationAttempt.STATUS_SECURITY_HOLD
+        attempt.error = "Blocked: SIM on a security hold (" + ", ".join(reasons or ["held"]) + ")."
+        attempt.save()
+    if order.status != RechargeOrder.STATUS_ON_HOLD_SECURITY:
+        order.status = RechargeOrder.STATUS_ON_HOLD_SECURITY
+        order.save(update_fields=["status", "updated_at"])
+    if first_time:
+        logger.warning("Recharge %s held: SIM on a security hold (%s)", order.order_ref, ", ".join(reasons))
+        from core.notify import notify_ops_of_held_recharge
+
+        notify_ops_of_held_recharge(order.order_ref, reasons)
+    return attempt
+
+
+class ReleaseRefused(Exception):
+    pass
+
+
+def release_security_hold(order: RechargeOrder):
+    """Operations: try a held order again once the hold is over. The hold is
+    checked again; there is no override. Returns the attempt."""
+    if order.status != RechargeOrder.STATUS_ON_HOLD_SECURITY:
+        raise ReleaseRefused(f"{order.order_ref} is not on a security hold.")
+    reasons = security_hold.order_blockers(order)
+    if reasons:
+        raise ReleaseRefused(f"{order.order_ref} is still on a security hold ({', '.join(reasons)}).")
+    order.reactivation_attempts.filter(status=ReactivationAttempt.STATUS_SECURITY_HOLD).update(
+        status=ReactivationAttempt.STATUS_PENDING, error="Released by Operations after the security hold.",
+        updated_at=timezone.now(),
+    )
+    order.status = RechargeOrder.STATUS_PROCESSING
+    order.save(update_fields=["status", "updated_at"])
+    if not order.sim_serial:
+        order.status = RechargeOrder.STATUS_COMPLETED
+        order.completed_at = timezone.now()
+        order.save(update_fields=["status", "completed_at", "updated_at"])
+        return None
+    # force: an attempt that used up its retries before the hold must still run once now.
+    return reactivate_for_order(order, force=True)
+
+
 def retry_failed_reactivations(limit=50):
-    """Called by management command / celery beat. Retries failed/pending attempts."""
+    """Called by management command / celery beat. Retries failed/pending attempts.
+
+    Attempts blocked by a security hold are never picked up here: only
+    Operations release them (`release_security_hold`). A pending or failed
+    attempt whose SIM has since gone on hold is held by `reactivate_for_order`.
+    """
     attempts = ReactivationAttempt.objects.filter(
         status__in=[ReactivationAttempt.STATUS_FAILED, ReactivationAttempt.STATUS_PENDING],
         attempts__lt=MAX_ATTEMPTS,
     ).select_related("order").order_by("updated_at")[:limit]
 
-    results = {"succeeded": 0, "failed": 0, "skipped": 0}
+    results = {"succeeded": 0, "failed": 0, "skipped": 0, "held": 0}
 
     for attempt in attempts:
         order = attempt.order
@@ -254,6 +314,8 @@ def retry_failed_reactivations(limit=50):
             results["succeeded"] += 1
         elif result and result.status == ReactivationAttempt.STATUS_SKIPPED:
             results["skipped"] += 1
+        elif result and result.status == ReactivationAttempt.STATUS_SECURITY_HOLD:
+            results["held"] += 1
         else:
             results["failed"] += 1
 
