@@ -16,7 +16,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework import status
 from .serializers import BqOrderSerializer
 from .models import BqOrder, CheckoutPayment, StripeWebhookEvent
-from . import line_cap, payment_verification, sim_fulfilment
+from . import line_cap, order_items, payment_verification, sim_fulfilment, status_access
 from .pricing import CheckoutError, money, price_cart
 from apps.add_line.services import capacity
 from apps.coupons.models import Coupon, CouponUsage
@@ -339,7 +339,9 @@ class CheckoutCreateIntentView(APIView):
             return Response({"error": f"Payment initialization failed: {exc}"}, status=status.HTTP_502_BAD_GATEWAY)
 
         payment.stripe_payment_intent_id = intent.id
-        payment.save(update_fields=["stripe_payment_intent_id"])
+        # Order-bound credential for the status lookups (Returns Addendum Q5).
+        status_token = status_access.issue(payment)
+        payment.save(update_fields=["stripe_payment_intent_id", "status_token_hash", "status_token_expires_at"])
         payment_methods.record_checkout_save(
             request.user, card_plan, intent.id,
             source=PaymentMethodSetup.Source.CHECKOUT,
@@ -350,6 +352,9 @@ class CheckoutCreateIntentView(APIView):
         return Response({
             "clientSecret": intent.client_secret,
             "order_ref": payment.order_ref,
+            # Send back as the X-Checkout-Status-Token header when polling
+            # checkout/order-status/ and checkout/confirm/ (never in the URL).
+            "statusToken": status_token,
             "totals": priced.totals(),
         })
 
@@ -359,27 +364,37 @@ class CheckoutCreateIntentView(APIView):
 class CheckoutOrderStatusView(APIView):
     """GET /api/v1/checkout/order-status/<order_ref>/
 
-    Public — the frontend polls this after stripe.confirmPayment() succeeds,
-    waiting for the WEBHOOK (not the browser) to have processed the order.
-    This is what replaces the old client-side SIM_ORDER_URL / ORDER_URL POSTs.
+    The frontend polls this after stripe.confirmPayment() succeeds, waiting for
+    the WEBHOOK (not the browser) to have processed the order.
+
+    Needs the order's credential from create-intent in the
+    `X-Checkout-Status-Token` header (Returns Addendum Q5, status_access.py).
+    Wrong/expired credential, or an unknown reference → 404 {"found": false}.
+    No credential → answered only while CHECKOUT_STATUS_LEGACY_ACCESS_ENABLED
+    is on (rollout), in exactly the old shape — including the Stripe
+    PaymentIntent ID, because the live page uses it to decide whether to call
+    checkout/confirm/. A request WITH a valid credential never gets the ID; it
+    disappears entirely once legacy access is switched off.
     """
     permission_classes = [AllowAny]
 
     def get(self, request, order_ref):
-        payment = CheckoutPayment.objects.filter(order_ref=order_ref).first()
-        if not payment:
+        payment, scoped = status_access.resolve(request, order_ref)
+        if payment is None:
             return Response({"found": False}, status=status.HTTP_404_NOT_FOUND)
 
-        return Response({
+        body = {
             "found": True,
             "order_ref": payment.order_ref,
             "status": payment.status,        # pending | paid | failed
             "processed": payment.processed,  # true once order rows exist
-            "stripe_payment_intent_id": payment.stripe_payment_intent_id or "",
-            # SIM activation on Transatel: "" (no SIM plans / older order) |
-            # pending | processing | done | failed | needs_review | manual.
-            "sim_status": payment.sim_status,
-        })
+        }
+        if not scoped:  # legacy rollout only: unchanged response for the current page
+            body["stripe_payment_intent_id"] = payment.stripe_payment_intent_id or ""
+        # SIM activation on Transatel: "" (no SIM plans / older order) |
+        # pending | processing | done | failed | needs_review | manual.
+        body["sim_status"] = payment.sim_status
+        return Response(body)
 
 
 class ConfirmCheckoutView(APIView):
@@ -397,6 +412,9 @@ class ConfirmCheckoutView(APIView):
         { success, order_ref, processed, status }
     `processed` turns true once the webhook has handled the payment; the page
     can keep polling GET checkout/order-status/<order_ref>/ until then.
+
+    Same credential rule as order-status (header, or `status_token` in the
+    body); a refused credential looks exactly like an unknown order.
     """
     permission_classes = [AllowAny]
 
@@ -405,7 +423,7 @@ class ConfirmCheckoutView(APIView):
         if not order_ref:
             return Response({"success": False, "message": "order_ref is required."}, status=400)
 
-        payment = CheckoutPayment.objects.filter(order_ref=order_ref).first()
+        payment, _scoped = status_access.resolve(request, order_ref)
         if not payment:
             return Response({"success": False, "message": "Order not found."}, status=404)
 
@@ -478,6 +496,10 @@ def _process_checkout_payment(payment: CheckoutPayment):
         if other_lines:
             BqOrder.objects.create(raw_data={**data, "cart": other_lines})
 
+        # Immutable line snapshots for returns/refunds (Returns Addendum Q1).
+        # Own savepoint, never raises: it can't stop this order being processed.
+        order_items.record_safely(locked)
+
         locked.processed = True
         update_fields = ["processed", "updated_at"]
         if sim_fulfilment.sim_plan_lines(data):
@@ -499,6 +521,9 @@ def _process_checkout_payment(payment: CheckoutPayment):
 
     # Tell the team (runs once: the 'processed' guard above stops repeats)
     _notify_team_of_checkout(payment)
+
+
+_RETURNS_EVENT_TYPES = ("refund.created", "refund.updated", "refund.failed", "charge.refunded")
 
 
 @csrf_exempt  # nosemgrep: no-csrf-exempt -- Stripe webhook, verified via signature, not CSRF token
@@ -583,6 +608,20 @@ def checkout_webhook(request):
             except payment_verification.StripeUnavailable:
                 logger.warning("Checkout webhook for %s: Stripe unavailable, asking Stripe to retry", ref)
                 return HttpResponse("Payment check unavailable, retry later", status=503)
+
+    elif etype in _RETURNS_EVENT_TYPES and getattr(settings, "RETURNS_REFUND_RECORDING_ENABLED", False):
+        # Refund events (Returns Addendum Q13): their own branch, never the
+        # payment path above. Errors are isolated and make Stripe retry.
+        from apps.returns import webhooks as returns_webhooks
+
+        try:
+            ref = returns_webhooks.handle(event)
+        except payment_verification.StripeUnavailable:
+            logger.warning("Checkout webhook %s: Stripe unavailable for refund check, asking Stripe to retry", etype)
+            return HttpResponse("Refund check unavailable, retry later", status=503)
+        except Exception:
+            logger.exception("Checkout webhook %s (%s) failed in returns; Stripe will retry", etype, event_id)
+            return HttpResponse("Refund event not processed, retry later", status=500)
 
     if event_id:
         StripeWebhookEvent.objects.get_or_create(

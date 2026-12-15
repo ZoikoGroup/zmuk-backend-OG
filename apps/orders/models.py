@@ -91,6 +91,11 @@ class CheckoutPayment(models.Model):
     sim_attempted_at = models.DateTimeField(null=True, blank=True)
     sim_last_error = models.TextField(blank=True, default="")
 
+    # Order-bound polling credential for the status lookups (Returns Addendum
+    # v1.1 Q5, apps/orders/status_access.py). Only the SHA-256 hash is kept.
+    status_token_hash = models.CharField(max_length=64, blank=True, default="", editable=False)
+    status_token_expires_at = models.DateTimeField(null=True, blank=True, editable=False)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -130,6 +135,104 @@ class CheckoutPayment(models.Model):
 
     def __str__(self):
         return f"{self.order_ref} · {self.status}"
+
+
+class OrderItem(models.Model):
+    """One immutable line-level purchase snapshot of a paid checkout
+    (Returns CTO Addendum v1.1, Q1 and Q11).
+
+    Written once, by apps/orders/order_items.py, when the order is processed
+    after verified payment, or by `manage.py backfill_order_items` for older
+    orders. Built only from the order's own stored payload (the server-priced
+    cart): never from current catalogue prices, and the payload is never
+    changed. Amounts are in minor units (pence) and are what was actually paid:
+    the order-wide coupon is allocated pro rata by line gross with
+    deterministic penny rounding (Q11).
+
+    A line that can't be resolved, or an order whose lines don't add up to the
+    amount charged, is kept with review_status=needs_review (Finance checks
+    it); nothing is guessed. Only the review fields may change afterwards.
+    """
+
+    class Kind(models.TextChoices):
+        PRODUCT = "product", "Device / product"
+        PLAN = "plan", "Plan / SIM"
+        UNKNOWN = "unknown", "Unknown (review)"
+
+    class Source(models.TextChoices):
+        CHECKOUT = "checkout", "Written at payment"
+        BACKFILL = "backfill", "Rebuilt from the stored payload"
+
+    class Review(models.TextChoices):
+        OK = "ok", "OK"
+        NEEDS_REVIEW = "needs_review", "Needs review"
+        CONFIRMED = "confirmed", "Checked by Finance"
+
+    REVIEW_FIELDS = frozenset({"review_status", "review_note", "reviewed_by", "reviewed_at"})
+
+    payment = models.ForeignKey(CheckoutPayment, on_delete=models.PROTECT, related_name="items")
+    line_no = models.PositiveSmallIntegerField()  # position in the stored cart (information only)
+    origin_line_id = models.CharField(max_length=160)  # cartKey (made unique within the order)
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    product_variant = models.ForeignKey(
+        "products.ProductVariant", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    plan = models.ForeignKey("plans.Plan", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    sku = models.CharField(max_length=100, blank=True, default="")
+    name = models.CharField(max_length=255, blank=True, default="")
+    quantity = models.PositiveIntegerField()
+
+    currency = models.CharField(max_length=8, default="gbp")
+    unit_list_pence = models.PositiveIntegerField(default=0)      # before verified discounts
+    unit_gross_pence = models.PositiveIntegerField(default=0)     # unit price charged before the coupon
+    line_gross_pence = models.PositiveIntegerField(default=0)     # unit_gross × quantity
+    discount_pence = models.PositiveIntegerField(default=0)       # this line's share of the order coupon
+    paid_pence = models.PositiveIntegerField(default=0)           # line_gross − discount (VAT inclusive)
+    vat_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    paid_vat_pence = models.PositiveIntegerField(default=0)
+    paid_net_pence = models.PositiveIntegerField(default=0)
+    delivery_pence = models.PositiveIntegerField(default=0)       # share of the order's delivery charge
+
+    source = models.CharField(max_length=10, choices=Source.choices)
+    snapshot_version = models.PositiveSmallIntegerField(default=1)
+    provenance = models.JSONField(default=dict, blank=True)  # how each figure was derived
+
+    review_status = models.CharField(max_length=16, choices=Review.choices, default=Review.OK, db_index=True)
+    review_note = models.TextField(blank=True, default="")
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["payment_id", "line_no"]
+        constraints = [
+            models.UniqueConstraint(fields=["payment", "origin_line_id"], name="orders_item_one_per_origin_line"),
+            models.UniqueConstraint(fields=["payment", "line_no"], name="orders_item_one_per_position"),
+        ]
+        permissions = [
+            ("review_order_item", "Finance: confirm or annotate an order item snapshot"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            fields = set(kwargs.get("update_fields") or ())
+            if not fields or not fields <= self.REVIEW_FIELDS:
+                raise ValueError("Order items are immutable; only the review fields may change.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Order items are never deleted.")
+
+    @property
+    def unit_paid_pence(self) -> int:
+        """Average paid per unit (floor); per-unit refunds use returns.services.refunds."""
+        return self.paid_pence // self.quantity if self.quantity else 0
+
+    def __str__(self):
+        return f"{self.payment.order_ref} #{self.line_no} {self.name or self.sku} ×{self.quantity}"
 
 
 class LineSlotRelease(models.Model):

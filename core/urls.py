@@ -46,7 +46,8 @@ urlpatterns = [
     path("api/v1/", include("apps.plan_change.urls")),  # Change or upgrade plan: lines/<id>/change-plan/…, change-plan/<ref>/
     path("api/v1/", include("apps.offers.urls")),  # Latest offers: limited-time offer cards (offers/)
     path("api/v1/", include("apps.sim_change.urls")),  # Change SIM type (CT-005): lines/<id>/sim-type-options|changes, sim-type-changes/<id>/
-    path("api/v1/payment-methods/", include("apps.payment_methods.urls")),  # Saved cards: list, add (SetupIntent), default, remove, webhook
+    path("api/v1/payment-methods/", include("apps.payment_methods.urls")),
+    path("api/v1/", include("apps.returns.urls")),  # Returns, refunds & repairs: returns/staff/… (staff only, B10)  # Saved cards: list, add (SetupIntent), default, remove, webhook
     path("api/", include("apps.enterprise.urls")),
     path("api/", include("apps.public_sector.urls")),
     path('api/', include('apps.integrations.urls')),
