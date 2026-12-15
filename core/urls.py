@@ -27,10 +27,12 @@ urlpatterns = [
   
     path("api/",include("apps.travelpartners.urls")),
     path("api/",include("apps.activation.urls")),
-path("api/", include("apps.contact.urls")),
+    # Activate your SIM: status and set-up (CTO ZMUK-ACT-001). Off unless ACTIVATION_STATUS_ENABLED.
+    path("api/v1/activation/", include("apps.activation.v1_urls")),
+    path("api/", include("apps.contact.urls")),
     path("api/v1/", include("apps.coupons.api_urls")),
     path("api/", include("apps.switch.urls")),
-   path("api/", include("apps.news.urls")),
+    path("api/", include("apps.news.urls")),
     path('api/newsletter/', include('apps.newsletter.urls')),
     path('jobs/', include('apps.jobs.urls')),
     path('careers/', include('apps.careers.urls')),
@@ -49,7 +51,7 @@ path("api/", include("apps.contact.urls")),
     path("api/", include("apps.public_sector.urls")),
     path('api/', include('apps.integrations.urls')),
     path("api/security/", include("apps.security.urls")),
-   path("api/support/", include("apps.support.urls")),
+    path("api/support/", include("apps.support.urls")),
     
 
 

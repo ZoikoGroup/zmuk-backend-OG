@@ -296,6 +296,14 @@ REST_FRAMEWORK = {
         # Change or upgrade plan (apps.plan_change).
         "plan_change_quote": "30/hour",
         "plan_change_create": "10/hour",
+        # Activate your SIM (apps.activation, CTO ZMUK-ACT-001). Per IP unless
+        # noted; per-email limits are counted in the database (utils.can_resend).
+        "activation_guest_start": "10/hour",
+        "activation_guest_verify": "30/hour",
+        "activation_status": "120/hour",          # per account, or per IP for guests
+        "activation_status_session": "60/hour",   # per guest pass (browser session)
+        "activation_sim_match": "20/hour",
+        "activation_assistance": "10/hour",
     },
 }
 
@@ -311,6 +319,19 @@ CORS_ALLOWED_ORIGINS = os.getenv(
     "http://127.0.0.1:3001,"
     "https://react.zoikomobile.co.uk",
 ).split(",")
+
+# CORS headers only on /api/ (CTO ZMUK-ACT-001 review): the Django admin, which
+# uses a session cookie, never gets them, so no website script can ever read
+# an admin page. Checked 11 Dec 2026: no browser call uses a non-/api/ path
+# (blog images load from /media/ via <img>, which doesn't use CORS).
+CORS_URLS_REGEX = r"^/api/.*$"
+
+# Lets the website send the Activate-your-SIM guest pass cookie (HttpOnly,
+# SameSite=Strict, host-only on the API). Only listed origins, never "*".
+# Existing calls are unaffected: none use credentials, and no API accepts a
+# cookie login. RULE: never let an API authenticate by cookie without a CSRF /
+# Origin check (see apps/activation/services/security.py).
+CORS_ALLOW_CREDENTIALS = os.getenv("CORS_ALLOW_CREDENTIALS", "False") == "True"
 
 CORS_ALLOW_HEADERS = [
     "accept",
@@ -687,6 +708,41 @@ SECURITY_ALERT_EMAIL = os.getenv("SECURITY_ALERT_EMAIL", "")
 # recorded, so a risk check covering earlier dates reports "history
 # unavailable" instead of treating the account as clean (clarification B3).
 ACCOUNT_SECURITY_EVENTS_SINCE = os.getenv("ACCOUNT_SECURITY_EVENTS_SINCE", "2026-11-26")
+
+# =============================================================================
+# ACTIVATE YOUR SIM (apps.activation) — CTO decision ZMUK-ACT-001 v1.0, 11 Dec 2026
+# =============================================================================
+# Status and set-up only: never activates on Transatel, never shows eSIM
+# credentials, never links a SIM to an account by email (D1, D5, D11).
+
+# Main switch for the /api/v1/activation/ endpoints (Stage 1 dark build: OFF).
+ACTIVATION_STATUS_ENABLED = os.getenv("ACTIVATION_STATUS_ENABLED", "False") == "True"
+# Stage 3 canary. When either list is set, only these signed-in account ids
+# (comma list) or order references (CHK-…, comma list) may use the journey.
+ACTIVATION_CANARY_USER_IDS = os.getenv("ACTIVATION_CANARY_USER_IDS", "")
+ACTIVATION_CANARY_ORDER_REFS = os.getenv("ACTIVATION_CANARY_ORDER_REFS", "")
+# Guest order pass lifetime (D4 / section 04: 15 minutes).
+ACTIVATION_GRANT_MINUTES = int(os.getenv("ACTIVATION_GRANT_MINUTES", "15"))
+# Wrong ICCID tries allowed on one pass before it stops matching.
+ACTIVATION_SIM_MATCH_MAX_ATTEMPTS = int(os.getenv("ACTIVATION_SIM_MATCH_MAX_ATTEMPTS", "5"))
+# The July 2026 form endpoints (/api/otp/request|verify/, /api/activate/).
+# Turn off once the frontend uses /api/v1/activation/; they then answer 410.
+ACTIVATION_LEGACY_FORM_ENABLED = os.getenv("ACTIVATION_LEGACY_FORM_ENABLED", "True") == "True"
+# Read-only Transatel subscriber read for a verified order's own SIMs that have
+# no Line yet (guest orders), cached ACTIVATION_SUPPLIER_READ_CACHE_SECONDS.
+# Without it such SIMs show "processing", never "active".
+ACTIVATION_SUPPLIER_READS_ENABLED = os.getenv("ACTIVATION_SUPPLIER_READS_ENABLED", "False") == "True"
+ACTIVATION_SUPPLIER_READ_CACHE_SECONDS = int(os.getenv("ACTIVATION_SUPPLIER_READ_CACHE_SECONDS", "600"))
+# "Your SIM is active" email, once per line, after Transatel confirms (D7).
+ACTIVATION_SERVICE_LIVE_NOTICE_ENABLED = os.getenv("ACTIVATION_SERVICE_LIVE_NOTICE_ENABLED", "False") == "True"
+# R2 secure eSIM set-up in MyZoiko is live: eSIM buyers are pointed there.
+ACTIVATION_ESIM_SECURE_SETUP_ENABLED = os.getenv("ACTIVATION_ESIM_SECURE_SETUP_ENABLED", "False") == "True"
+# Customer emails from this journey: "thread" (production: the reply never
+# waits for, or reveals, an email being sent) or "inline" (tests).
+ACTIVATION_EMAIL_MODE = os.getenv(
+    "ACTIVATION_EMAIL_MODE",
+    "inline" if sys.argv[1:2] == ["test"] else "thread",
+)
 
 # =============================================================================
 # CHANGE OR UPGRADE PLAN (apps.plan_change) — CTO decision v1.0 + Addendum V1.1

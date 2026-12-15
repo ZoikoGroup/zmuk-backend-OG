@@ -181,6 +181,29 @@ def notify_team_of_line_conflict(order_ref, reason):
     )
 
 
+def notify_team_of_activation_help(case_ref, order_ref, kind_label, channel):
+    """Email the team that a customer asked for help on the Activate-your-SIM
+    page (CTO ZMUK-ACT-001). References only. Never raises."""
+    return _send_ops_alert(
+        f"ACTION NEEDED: SIM set-up help requested ({_clean(case_ref)})",
+        [
+            "A customer asked for help on the Activate your SIM page. Nothing was activated, claimed or "
+            "retried automatically.",
+            "",
+            f"Case: {_clean(case_ref)}",
+            f"Order reference: {_clean(order_ref) or '(not given: signed-in account case)'}",
+            f"Problem: {_clean(kind_label)}",
+            f"Raised by: {'a guest with a verified order pass' if channel == 'guest' else 'a signed-in customer'}",
+            "",
+            "Check the order, SIM allocation and supplier state before contacting the customer. "
+            "Do not activate an unidentified or unpaid SIM (D2).",
+            "Find it in Django admin: Activation > Activation assistance cases > search the case.",
+            "This is an automatic notification from the Zoiko Mobile backend.",
+        ],
+        case_ref,
+    )
+
+
 def notify_team_of_line_limit_hold(order_ref, reason):
     """Email the team that a PAID website order was held because the account
     has no free line slot (five-line limit addendum 04). Never raises."""
