@@ -140,6 +140,22 @@ def _send_ops_alert(subject, lines, log_ref, recipients=None):
         return False
 
 
+def returns_recipients():
+    """RETURNS_ALERT_EMAIL (comma-separated), else the Operations mailbox."""
+    raw = getattr(settings, "RETURNS_ALERT_EMAIL", "") or ""
+    found = [a.strip() for a in str(raw).replace(";", ",").split(",") if a.strip()]
+    return found or purchase_recipients()
+
+
+def notify_team_of_return_deadlines(lines, overdue=0, total=0):
+    """Email the returns team about refund deadlines due soon / overdue / needing
+    review (Returns Addendum v1.1 Q10). References only. Never raises."""
+    prefix = "ACTION NEEDED: " if overdue else ""
+    subject = f"{prefix}Returns deadlines: {total} case alert(s)" + (f", {overdue} overdue" if overdue else "")
+    return _send_ops_alert(subject, [_clean(line) if line else "" for line in lines], "returns deadlines",
+                           recipients=returns_recipients())
+
+
 def notify_team_of_held_transfer(line_ref, code_type, operation):
     """Email the team that a waiting PAC/STAC is held because another change
     holds the line (one change per line). Never raises."""

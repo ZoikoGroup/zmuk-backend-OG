@@ -97,6 +97,10 @@ INSTALLED_APPS = [
     "apps.sim_change",
     "apps.line_ledger",
     "apps.plan_change",
+    # Returns, Refunds & Repairs foundations (CTO Addendum v1.1, dark).
+    "apps.shipments",
+    "apps.inventory",
+    "apps.returns",
 
     # Third-party apps
     "django_ckeditor_5",
@@ -304,6 +308,12 @@ REST_FRAMEWORK = {
         "activation_status_session": "60/hour",   # per guest pass (browser session)
         "activation_sim_match": "20/hour",
         "activation_assistance": "10/hour",
+        # Returns, refunds & repairs (Addendum v1.1 Q6): per IP for the link
+        # steps, per guest session / per account afterwards.
+        "returns_link_request": "10/hour",
+        "returns_link_redeem": "30/hour",
+        "returns_guest": "120/hour",
+        "returns_account": "120/hour",
     },
 }
 
@@ -347,6 +357,8 @@ CORS_ALLOW_HEADERS = [
     # Switch & Save submit (duplicate protection). Without it the browser's
     # preflight fails and the request never reaches us.
     "idempotency-key",
+    # Checkout status credential (Returns Addendum v1.1 Q5, apps/orders/status_access.py).
+    "x-checkout-status-token",
 ]
 
 CORS_ALLOW_METHODS = [
@@ -723,6 +735,10 @@ ACTIVATION_CANARY_USER_IDS = os.getenv("ACTIVATION_CANARY_USER_IDS", "")
 ACTIVATION_CANARY_ORDER_REFS = os.getenv("ACTIVATION_CANARY_ORDER_REFS", "")
 # Guest order pass lifetime (D4 / section 04: 15 minutes).
 ACTIVATION_GRANT_MINUTES = int(os.getenv("ACTIVATION_GRANT_MINUTES", "15"))
+# A signed-in customer's unpaid checkout shows as "payment in progress" for
+# this long, then is hidden: every visit to the payment step creates a pending
+# order, and an abandoned one would otherwise show for ever.
+ACTIVATION_PENDING_VISIBLE_MINUTES = int(os.getenv("ACTIVATION_PENDING_VISIBLE_MINUTES", "30"))
 # Wrong ICCID tries allowed on one pass before it stops matching.
 ACTIVATION_SIM_MATCH_MAX_ATTEMPTS = int(os.getenv("ACTIVATION_SIM_MATCH_MAX_ATTEMPTS", "5"))
 # The July 2026 form endpoints (/api/otp/request|verify/, /api/activate/).
@@ -814,6 +830,43 @@ MAIN_CHECKOUT_GUEST_MAX_LINES = int(os.getenv("MAIN_CHECKOUT_GUEST_MAX_LINES", "
 # (0 = never escalate).
 LINE_LIMIT_REFUSAL_ALERT_COUNT = int(os.getenv("LINE_LIMIT_REFUSAL_ALERT_COUNT", "5"))
 LINE_LIMIT_REFUSAL_ALERT_HOURS = int(os.getenv("LINE_LIMIT_REFUSAL_ALERT_HOURS", "24"))
+
+# ── Returns, Refunds & Repairs (CTO ZMUK-RET-DEC-001 v1.0 + Addendum v1.1) ──
+# P0 (Q5): checkout status lookups need the order-bound credential returned by
+# create-intent. While LEGACY access is on, a request with NO credential is
+# still answered in the old shape (PaymentIntent ID included) so the live page
+# keeps working; switch it off once the frontend sends the credential and checkouts
+# started before that have finished. A presented credential is always checked.
+CHECKOUT_STATUS_TOKEN_TTL_MINUTES = int(os.getenv("CHECKOUT_STATUS_TOKEN_TTL_MINUTES", "60"))
+CHECKOUT_STATUS_LEGACY_ACCESS_ENABLED = os.getenv("CHECKOUT_STATUS_LEGACY_ACCESS_ENABLED", "True") == "True"
+# Q1: write immutable OrderItem snapshots when a paid order is processed
+# (own savepoint; can never stop the order). Kill switch only.
+ORDER_ITEMS_ON_PAYMENT_ENABLED = os.getenv("ORDER_ITEMS_ON_PAYMENT_ENABLED", "True") == "True"
+# Q11: assumed standard VAT rate for snapshots until Finance approves SKU-level VAT.
+ORDER_ITEM_VAT_RATE_PERCENT = os.getenv("ORDER_ITEM_VAT_RATE_PERCENT", "20.00")
+# Addendum §05 feature controls: all OFF by default. A flag change never
+# removes audit/financial records or reverses Stripe operations.
+RETURNS_SELF_SERVICE_ENABLED = os.getenv("RETURNS_SELF_SERVICE_ENABLED", "False") == "True"
+RETURNS_REFUND_RECORDING_ENABLED = os.getenv("RETURNS_REFUND_RECORDING_ENABLED", "False") == "True"
+DEVICE_STOCK_RESERVATIONS_ENABLED = os.getenv("DEVICE_STOCK_RESERVATIONS_ENABLED", "False") == "True"
+RETURNS_MYZOIKO_ENABLED = os.getenv("RETURNS_MYZOIKO_ENABLED", "False") == "True"
+# Automated refund creation stays separately disabled (Addendum Q7, §05).
+RETURNS_REFUND_AUTOMATION_ENABLED = os.getenv("RETURNS_REFUND_AUTOMATION_ENABLED", "False") == "True"
+# Q6: guest link (single use, to the ORDER's email) and order-scoped guest session.
+RETURNS_GUEST_LINK_TTL_MINUTES = int(os.getenv("RETURNS_GUEST_LINK_TTL_MINUTES", "30"))
+RETURNS_GUEST_LINK_MAX_PER_HOUR = int(os.getenv("RETURNS_GUEST_LINK_MAX_PER_HOUR", "3"))
+RETURNS_GUEST_SESSION_MINUTES = int(os.getenv("RETURNS_GUEST_SESSION_MINUTES", "60"))
+RETURNS_GUEST_SESSION_IDLE_MINUTES = int(os.getenv("RETURNS_GUEST_SESSION_IDLE_MINUTES", "15"))
+RETURNS_LINK_PATH = os.getenv("RETURNS_LINK_PATH", "/returns-refunds-repairs")
+# Staff returns API (/api/v1/returns/staff/…): 404 to everyone, superusers included, until switched on.
+RETURNS_STAFF_API_ENABLED = os.getenv("RETURNS_STAFF_API_ENABLED", "False") == "True"
+# Q10: deadline alerts (send_return_deadline_alerts). Empty email → the Operations mailbox.
+RETURNS_ALERT_EMAIL = os.getenv("RETURNS_ALERT_EMAIL", "")
+RETURNS_DEADLINE_ALERT_DAYS = int(os.getenv("RETURNS_DEADLINE_ALERT_DAYS", "2"))
+# Q14: expired links and sessions are deleted this long after they end (purge_return_access).
+RETURNS_ACCESS_RETENTION_HOURS = int(os.getenv("RETURNS_ACCESS_RETENTION_HOURS", "24"))
+# Q4: initial device reservation TTL (released only after Stripe confirms a safe terminal state).
+DEVICE_STOCK_RESERVATION_TTL_MINUTES = int(os.getenv("DEVICE_STOCK_RESERVATION_TTL_MINUTES", "30"))
 
 # eSIM needs a verified account (CTO Addendum V1.4 §6.1). FAILS CLOSED: the
 # rule is ON unless this is explicitly one of false/0/off/no. Missing, empty

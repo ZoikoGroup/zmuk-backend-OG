@@ -2,7 +2,7 @@ from django import forms
 from django.contrib import admin
 
 from . import slot_release
-from .models import BqOrder, CheckoutPayment, LineSlotRelease, StripeWebhookEvent
+from .models import BqOrder, CheckoutPayment, LineSlotRelease, OrderItem, StripeWebhookEvent
 from django.utils.html import format_html
 import json
 
@@ -54,8 +54,52 @@ class BqOrderAdmin(admin.ModelAdmin):
     formatted_json.short_description = "Bq Order JSON Data"
 
 
+class OrderItemInline(admin.TabularInline):
+    """Immutable line snapshots (Returns Addendum Q1): view only."""
+
+    model = OrderItem
+    extra = 0
+    can_delete = False
+    fields = ("line_no", "kind", "name", "sku", "quantity", "unit_gross_pence", "discount_pence",
+              "paid_pence", "paid_vat_pence", "delivery_pence", "source", "review_status", "review_note")
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OrderItem)
+class OrderItemAdmin(admin.ModelAdmin):
+    """Finance checks flagged snapshots here; amounts can never be edited."""
+
+    list_display = ("payment", "line_no", "kind", "name", "quantity", "paid_pence", "source", "review_status")
+    list_filter = ("review_status", "kind", "source")
+    search_fields = ("payment__order_ref", "sku", "name")
+    readonly_fields = [f.name for f in OrderItem._meta.fields
+                       if f.name not in ("review_status", "review_note")] + ["reviewed_by", "reviewed_at"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.has_perm("orders.review_order_item")
+
+    def save_model(self, request, obj, form, change):
+        from django.utils import timezone
+
+        obj.reviewed_by, obj.reviewed_at = request.user, timezone.now()
+        obj.save(update_fields=["review_status", "review_note", "reviewed_by", "reviewed_at"])
+
+
 @admin.register(CheckoutPayment)
 class CheckoutPaymentAdmin(admin.ModelAdmin):
+    inlines = [OrderItemInline]
     list_display = (
         "order_ref", "email", "amount_display", "status",
         "processed", "sim_status", "created_at",

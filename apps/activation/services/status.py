@@ -18,9 +18,11 @@ Rules:
 """
 
 import logging
+from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.add_line.models import Line, PortRequest
@@ -35,6 +37,7 @@ logger = logging.getLogger("apps.activation")
 
 # ── State codes and customer wording (section 06) ───────────────────────────
 
+PAYMENT_IN_PROGRESS = "PAYMENT_IN_PROGRESS"
 PAYMENT_NOT_CONFIRMED = "PAYMENT_NOT_CONFIRMED"
 NO_SIM_IN_ORDER = "NO_SIM_IN_ORDER"
 ORDER_CONFIRMED_CHECKING = "ORDER_CONFIRMED_CHECKING"
@@ -45,6 +48,7 @@ CANNOT_CONFIRM = "CANNOT_CONFIRM"
 SECURITY_REVIEW = "SECURITY_REVIEW"
 
 MESSAGES = {
+    PAYMENT_IN_PROGRESS: "We're still confirming your payment. This usually takes a few minutes.",
     PAYMENT_NOT_CONFIRMED: "We haven't been able to confirm payment for this order yet.",
     NO_SIM_IN_ORDER: "This order doesn't include a SIM.",
     ORDER_CONFIRMED_CHECKING: "Your order is confirmed. We are checking your SIM set-up.",
@@ -63,6 +67,7 @@ CONTACT_SUPPORT = "CONTACT_SUPPORT"
 SET_UP_ESIM_IN_MYZOIKO = "SET_UP_ESIM_IN_MYZOIKO"
 
 NEXT_ACTION = {
+    PAYMENT_IN_PROGRESS: WAIT,
     PAYMENT_NOT_CONFIRMED: CONTACT_SUPPORT,
     NO_SIM_IN_ORDER: NONE,
     ORDER_CONFIRMED_CHECKING: WAIT,
@@ -222,7 +227,8 @@ def order_status(payment: CheckoutPayment, *, account_user=None) -> dict:
     }
 
     if payment.status != CheckoutPayment.STATUS_PAID:
-        state, updated = PAYMENT_NOT_CONFIRMED, payment.updated_at
+        state = PAYMENT_IN_PROGRESS if _recent_pending(payment) else PAYMENT_NOT_CONFIRMED
+        updated = payment.updated_at
     elif not sim_plan_lines(payment.payload):
         state, updated = NO_SIM_IN_ORDER, payment.updated_at
     else:
@@ -272,14 +278,47 @@ def order_status(payment: CheckoutPayment, *, account_user=None) -> dict:
     return result
 
 
+_MAX_ACCOUNT_ORDERS = 10
+# Rows read to find those 10: SIM-less orders are dropped in Python (the SIM
+# check reads the payload), so read a few extra.
+_ACCOUNT_SCAN_LIMIT = 30
+
+
+def _pending_cutoff():
+    minutes = int(getattr(settings, "ACTIVATION_PENDING_VISIBLE_MINUTES", 30))
+    return timezone.now() - timedelta(minutes=minutes)
+
+
+def _recent_pending(payment: CheckoutPayment) -> bool:
+    """A pending checkout young enough that the bank may still be confirming it.
+
+    Every visit to the payment step creates a pending CheckoutPayment; one the
+    customer never paid stays pending for ever, so age is what separates
+    "payment in progress" from an abandoned checkout.
+    """
+    return (payment.status == CheckoutPayment.STATUS_PENDING
+            and payment.created_at is not None
+            and payment.created_at >= _pending_cutoff())
+
+
 def account_status(user, order_ref: str = "") -> dict:
-    """The signed-in customer's own website orders (never another account's)."""
-    payments = CheckoutPayment.objects.filter(user=user).exclude(status=CheckoutPayment.STATUS_FAILED)
+    """The signed-in customer's own website SIM orders (never another account's).
+
+    Only paid orders, plus pending ones young enough to still be paying, and
+    only orders that contain a SIM. Abandoned checkouts and accessory-only
+    orders are not something to check here. Lines that didn't come from a
+    website order (add a number, claims, Switch) live on the dashboard.
+    """
+    payments = CheckoutPayment.objects.filter(user=user).filter(
+        Q(status=CheckoutPayment.STATUS_PAID)
+        | Q(status=CheckoutPayment.STATUS_PENDING, created_at__gte=_pending_cutoff())
+    )
     if order_ref:
         payments = payments.filter(order_ref=order_ref)
-    payments = payments.order_by("-created_at")[:10]
+    scanned = payments.order_by("-created_at")[:_ACCOUNT_SCAN_LIMIT]
+    shown = [p for p in scanned if sim_plan_lines(p.payload)][:_MAX_ACCOUNT_ORDERS]
     return {
-        "orders": [order_status(p, account_user=user) for p in payments],
+        "orders": [order_status(p, account_user=user) for p in shown],
         "help_case": _open_case(f"user:{user.pk}"),
     }
 

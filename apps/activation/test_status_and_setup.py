@@ -340,10 +340,62 @@ class AccountStatusTests(Base):
         self.assertEqual(sim["state"], "CANNOT_CONFIRM")
         self.assertNotIn("number_masked", sim)
 
-    def test_unpaid_order(self):
+    # ── Only real SIM orders are listed (15 Dec: abandoned checkouts showed) ──
+
+    def _abandoned(self, minutes_old=31, **extra):
+        payment = make_payment(user=self.user, status=CheckoutPayment.STATUS_PENDING,
+                               sim_status=CheckoutPayment.SIM_NONE, **extra)
+        CheckoutPayment.objects.filter(pk=payment.pk).update(
+            created_at=timezone.now() - timedelta(minutes=minutes_old))
+        return payment
+
+    def test_payment_still_being_confirmed_shows_as_in_progress(self):
         CheckoutPayment.objects.filter(pk=self.payment.pk).update(status=CheckoutPayment.STATUS_PENDING)
         order = self.client.get(STATUS).data["orders"][0]
-        self.assertEqual((order["state"], order["sims"]), ("PAYMENT_NOT_CONFIRMED", []))
+        self.assertEqual((order["state"], order["next_action"], order["sims"]),
+                         ("PAYMENT_IN_PROGRESS", "WAIT", []))
+
+    def test_abandoned_checkout_is_not_listed(self):
+        abandoned = self._abandoned()
+        refs = [o["order_ref"] for o in self.client.get(STATUS).data["orders"]]
+        self.assertEqual(refs, [self.payment.order_ref])
+        self.assertNotIn(abandoned.order_ref, refs)
+
+    @override_settings(ACTIVATION_PENDING_VISIBLE_MINUTES=60)
+    def test_pending_window_is_a_setting(self):
+        self._abandoned(minutes_old=45)
+        states = [o["state"] for o in self.client.get(STATUS).data["orders"]]
+        self.assertIn("PAYMENT_IN_PROGRESS", states)
+
+    def test_asking_for_an_abandoned_checkout_by_reference_returns_nothing(self):
+        abandoned = self._abandoned()
+        response = self.client.get(STATUS, {"order_ref": abandoned.order_ref})
+        self.assertEqual(response.data["orders"], [])
+
+    def test_order_without_a_sim_is_not_listed(self):
+        accessory = CheckoutPayment.objects.create(
+            email=EMAIL, user=self.user, amount_pence=999, status=CheckoutPayment.STATUS_PAID,
+            payload={"cart": [{"type": "product", "title": "Case", "quantity": 1}]})
+        refs = [o["order_ref"] for o in self.client.get(STATUS).data["orders"]]
+        self.assertNotIn(accessory.order_ref, refs)
+
+    def test_many_abandoned_checkouts_never_hide_a_real_order(self):
+        for _ in range(35):
+            self._abandoned()
+        refs = [o["order_ref"] for o in self.client.get(STATUS).data["orders"]]
+        self.assertEqual(refs, [self.payment.order_ref])
+
+    def test_failed_payment_is_not_listed(self):
+        CheckoutPayment.objects.filter(pk=self.payment.pk).update(status=CheckoutPayment.STATUS_FAILED)
+        self.assertEqual(self.client.get(STATUS).data["orders"], [])
+
+    def test_account_with_only_abandoned_checkouts_gets_an_empty_list(self):
+        CheckoutPayment.objects.filter(pk=self.payment.pk).delete()
+        self._abandoned()
+        self._abandoned(minutes_old=600)
+        response = self.client.get(STATUS)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["orders"], [])
 
     @override_settings(ACTIVATION_ESIM_SECURE_SETUP_ENABLED=True)
     def test_esim_points_to_secure_setup_and_never_shows_credentials(self):
