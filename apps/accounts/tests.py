@@ -1,4 +1,5 @@
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
@@ -7,6 +8,54 @@ from apps.accounts.models import UserProfile
 
 UPDATE_PROFILE_URL = "/api/accounts/update-profile/"
 DASHBOARD_URL = "/api/accounts/dashboard/"
+LOGIN_URL = "/api/accounts/login/"
+
+
+class LoginMessageTests(TestCase):
+    """Each login failure tells the customer what went wrong (bug 005)."""
+
+    NOT_REGISTERED = "This email is not registered. Please check the email or create an account."
+    WRONG_PASSWORD = "Incorrect password. Please try again or reset your password."
+
+    def setUp(self):
+        cache.clear()  # throttle counters
+        self.user = User.objects.create_user(
+            username="jane", email="jane@example.com", password="x-Strong-pass-1",
+        )
+        self.client = APIClient()
+
+    def _login(self, email="jane@example.com", password="x-Strong-pass-1"):
+        return self.client.post(LOGIN_URL, {"email": email, "password": password}, format="json")
+
+    def _assert_refused(self, res, message):
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data, {"non_field_errors": [message]})
+        self.assertFalse(Token.objects.exists())
+
+    def test_unregistered_email(self):
+        self._assert_refused(self._login(email="nobody@example.com"), self.NOT_REGISTERED)
+
+    def test_wrong_password(self):
+        self._assert_refused(self._login(password="wrong"), self.WRONG_PASSWORD)
+
+    def test_google_account_without_password(self):
+        self.user.set_unusable_password()
+        self.user.save()
+        self._assert_refused(self._login(), self.WRONG_PASSWORD)
+
+    def test_unverified_email(self):
+        self.user.is_active = False
+        self.user.save()
+        self._assert_refused(
+            self._login(),
+            "Please verify your email before logging in. "
+            "Check your inbox or register again to receive a new link.",
+        )
+
+    def test_correct_details_log_in(self):
+        res = self._login(email="Jane@Example.com")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["token"], Token.objects.get(user=self.user).key)
 
 
 class UpdateProfileTests(TestCase):

@@ -88,10 +88,14 @@ class LoginSerializer(serializers.Serializer):
         try:
             user_obj = User.objects.get(email__iexact=email)
         except User.DoesNotExist:
-            raise serializers.ValidationError("Invalid email or password.")
+            raise serializers.ValidationError(
+                "This email is not registered. Please check the email or create an account."
+            )
 
         if not user_obj.check_password(data["password"]):
-            raise serializers.ValidationError("Invalid email or password.")
+            raise serializers.ValidationError(
+                "Incorrect password. Please try again or reset your password."
+            )
 
         if not user_obj.is_active:
             raise serializers.ValidationError(
