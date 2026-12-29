@@ -27,7 +27,7 @@ jobs:
       - name: Dependency vulnerability scan (pip-audit)
         run: |
           pip install pip-audit
-          pip-audit -r requirements.txt
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940  # Pillow ImageMath: not used by this app, no fixed release yet
 
       - name: Static code analysis (Semgrep)
         run: |
