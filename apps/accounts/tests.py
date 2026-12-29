@@ -24,8 +24,9 @@ class LoginMessageTests(TestCase):
         )
         self.client = APIClient()
 
-    def _login(self, email="jane@example.com", password="x-Strong-pass-1"):
-        return self.client.post(LOGIN_URL, {"email": email, "password": password}, format="json")
+    def _login(self, **overrides):
+        data = {"email": "jane@example.com", "password": "x-Strong-pass-1", **overrides}
+        return self.client.post(LOGIN_URL, data, format="json")
 
     def _assert_refused(self, res, message):
         self.assertEqual(res.status_code, 400, res.data)
