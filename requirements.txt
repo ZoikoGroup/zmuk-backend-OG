@@ -1,5 +1,5 @@
 asgiref==3.12.1
-Django==6.1.4
+Django==6.0.11  # keep on 6.0.x: Django 6.1 needs PostgreSQL 15+, production runs 14.25
 django-ckeditor-5==0.2.20
 django-filter==26.1
 django-cors-headers==4.9.0
@@ -11,7 +11,7 @@ stripe==15.6.1
 cryptography==50.0.2
 reportlab==4.4.4
 requests==2.34.2
-sqlparse==0.6.0
+sqlparse==0.6.1
 tzdata==2026.3
 python-dotenv==1.2.3
 gunicorn==26.2.0

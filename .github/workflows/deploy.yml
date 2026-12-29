@@ -21,7 +21,7 @@ jobs:
             source venv/bin/activate
             pip install -r requirements.txt
             pip install pip-audit
-            pip-audit -r requirements.txt
+            pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940  # Pillow ImageMath: not used by this app, no fixed release yet
             python manage.py migrate --noinput
             python manage.py collectstatic --noinput
             sudo systemctl restart zoiko-mobile-uk-backend
